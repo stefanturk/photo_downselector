@@ -212,8 +212,8 @@ def test_all_to_backup_moves_every_member(tmp_path):
 
 
 def test_apply_multi_decision_keeps_several_and_backs_up_rest(tmp_path):
-    """Multi-keep: several members -> best (shared name auto-suffixed), rest ->
-    backup; the whole decision reverses cleanly."""
+    """Multi-keep: several members -> best (shared name numbered name_1..name_n),
+    rest -> backup; the whole decision reverses cleanly."""
     for name in ("a.jpg", "b.jpg", "c.jpg", "d.jpg"):
         (tmp_path / name).write_text(name)
     originals = {p.name for p in tmp_path.iterdir() if p.is_file()}
@@ -225,14 +225,57 @@ def test_apply_multi_decision_keeps_several_and_backs_up_rest(tmp_path):
 
     best = tmp_path / ds.BEST_DIR_NAME
     backup = tmp_path / ds.BACKUP_DIR_NAME
-    assert (best / "best_shot.jpg").exists()
-    assert (best / "best_shot_2.jpg").exists()      # shared name, auto-suffixed
+    assert (best / "best_shot_1.jpg").exists()      # numbered from 1
+    assert (best / "best_shot_2.jpg").exists()
+    assert not (best / "best_shot.jpg").exists()    # no bare name in a batch
     assert sorted(p.name for p in backup.iterdir()) == ["b.jpg", "d.jpg"]
 
     restored, errors = ds.undo_last_run(tmp_path)
     assert errors == [] and restored == 4
     assert {p.name for p in tmp_path.iterdir() if p.is_file()} == originals
     assert not best.exists() and not backup.exists()
+
+
+def test_apply_multi_decision_numbers_three_keepers(tmp_path):
+    """A name + 3 keepers -> name_1, name_2, name_3 in capture order."""
+    for name in ("a.jpg", "b.jpg", "c.jpg", "d.jpg"):
+        (tmp_path / name).write_text(name)
+    mover = ds.FileMover(tmp_path)
+    members = [ds.Fingerprint(tmp_path / n, 0, 0, None)
+               for n in ("a.jpg", "b.jpg", "c.jpg", "d.jpg")]
+    keepers = [members[0], members[1], members[2]]
+    mover.apply_multi_decision(members, keepers, new_name="stefan guitar")
+
+    best = tmp_path / ds.BEST_DIR_NAME
+    assert sorted(p.name for p in best.iterdir()) == [
+        "stefan_guitar_1.jpg", "stefan_guitar_2.jpg", "stefan_guitar_3.jpg"]
+    assert (tmp_path / ds.BACKUP_DIR_NAME / "d.jpg").exists()
+
+
+def test_apply_multi_decision_single_keeper_stays_bare(tmp_path):
+    """One keeper + a name keeps the bare name (no _1 suffix on a lone pick)."""
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        (tmp_path / name).write_text(name)
+    mover = ds.FileMover(tmp_path)
+    members = [ds.Fingerprint(tmp_path / n, 0, 0, None)
+               for n in ("a.jpg", "b.jpg", "c.jpg")]
+    mover.apply_multi_decision(members, [members[1]], new_name="stefan guitar")
+
+    best = tmp_path / ds.BEST_DIR_NAME
+    assert [p.name for p in best.iterdir()] == ["stefan_guitar.jpg"]
+
+
+def test_apply_multi_decision_no_name_keeps_original_stems(tmp_path):
+    """No typed name -> keepers keep their original stems (unchanged behavior)."""
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        (tmp_path / name).write_text(name)
+    mover = ds.FileMover(tmp_path)
+    members = [ds.Fingerprint(tmp_path / n, 0, 0, None)
+               for n in ("a.jpg", "b.jpg", "c.jpg")]
+    mover.apply_multi_decision(members, [members[0], members[1]], new_name="")
+
+    best = tmp_path / ds.BEST_DIR_NAME
+    assert sorted(p.name for p in best.iterdir()) == ["a.jpg", "b.jpg"]
 
 
 def test_undo_moves_reverses_one_decision_and_trims_log(tmp_path):

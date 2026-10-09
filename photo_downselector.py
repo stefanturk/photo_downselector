@@ -2,10 +2,11 @@
 """Photo Downselector — find near-duplicate shots, keep the best, back up the rest.
 
 Point it at a folder of photos. It fingerprints every image (perceptual hashes +
-capture time), auto-promotes clearly distinct one-off shots into a "best photos"
-folder, and for each group of look-alikes shows them side by side so you click the
-keeper. The rest move to "backup photos". Nothing is ever deleted, and every run is
-undoable via a move log.
+capture time), then walks you through two review steps: first a window of the
+distinct one-off shots (all pre-favorited — un-favorite any you don't want), then
+each group of look-alikes side by side so you pick the keeper(s). Favorites move to
+"best photos", the rest to "backup photos". Nothing is ever deleted, and every run
+is undoable via a move log.
 
 Run:  python3 photo_downselector.py
 
@@ -34,7 +35,8 @@ CACHE_DIR_NAME = ".downselector_cache"
 
 # Extensions we hash and group.
 HASHABLE_EXTS = {".jpg", ".jpeg", ".png"}
-# Extensions we can't (yet) hash — auto-promoted straight to "best photos".
+# Extensions we can't (yet) render/hash — reported and left untouched in the
+# source folder (Qt can't draw HEIC, so they'd show as broken tiles).
 PASSTHROUGH_EXTS = {".heic", ".heif"}
 ALL_IMAGE_EXTS = HASHABLE_EXTS | PASSTHROUGH_EXTS
 
@@ -502,12 +504,20 @@ class FileMover:
     def apply_multi_decision(self, members: list[Fingerprint],
                              keepers: list[Fingerprint],
                              new_name: str = "") -> None:
-        """Each keeper -> best (optional shared name; unique_destination auto-
-        suffixes so a typed name becomes name, name_2, …); all other members ->
-        backup. Promote keepers first so they claim the nicely-named slots."""
+        """Each keeper -> best; all other members -> backup. When a name is
+        given and more than one keeper is kept, the keepers are numbered
+        name_1, name_2, … name_n (so a batch reads as an explicit sequence
+        rather than name / name_2 / name_3). A single keeper, or no typed name,
+        keeps the bare name (or the original stems). Promote keepers first so
+        they claim the nicely-named slots."""
         keeper_paths = {k.path for k in keepers}
-        for k in keepers:
-            self.promote_to_best(k.path, new_name)
+        base = sanitize_name(new_name)
+        if base and len(keepers) > 1:
+            for i, k in enumerate(keepers, start=1):
+                self.promote_to_best(k.path, f"{base}_{i}")
+        else:
+            for k in keepers:
+                self.promote_to_best(k.path, new_name)
         for fp in members:
             if fp.path not in keeper_paths:
                 self.send_to_backup(fp.path)
@@ -644,8 +654,8 @@ def undo_last_run(source_folder: Path) -> tuple[int, list[str]]:
 @dataclass
 class AnalyzeResult:
     groups: list[Group]            # multi-member groups needing a decision
-    singletons: list[Fingerprint]  # auto-promote candidates
-    passthrough: list[Path]        # HEIC etc., auto-promote
+    singletons: list[Fingerprint]  # distinct one-offs (reviewed, pre-favorited)
+    passthrough: list[Path]        # HEIC etc. — reported, left in the folder
     errors: list[Fingerprint]      # failed to fingerprint
 
 
@@ -884,9 +894,10 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.deferred: list[Group] = []
             self.final_pass = False
             self.index = 0
-            self.auto_count = 0
+            self.phase = "distinct"         # "distinct" one-offs, then "groups"
             self.best_count = 0
             self.backup_count = 0
+            self.heic_left = 0              # HEIC left untouched in the folder
             self.undecided_count = 0
             self.active_index = 0
             self.tiles: list[ThumbTile] = []
@@ -894,6 +905,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.keep_btn: Optional[QPushButton] = None
             self.history: list[dict] = []   # step-back undo stack
             self.name_edit: Optional[QLineEdit] = None
+            self.preview_host: Optional[QWidget] = None  # big-preview container
 
             self.start_page = self._build_start_page()
             self.proc_page = self._build_processing_page()
@@ -1033,28 +1045,29 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 self._restart()
                 return
 
-            # Auto-promote singletons + passthrough (HEIC) straight to best.
-            for fp in result.singletons:
-                self.mover.promote_to_best(fp.path)
-                self.auto_count += 1
-                self.best_count += 1
-            for path in result.passthrough:
-                self.mover.promote_to_best(path)
-                self.auto_count += 1
-                self.best_count += 1
+            # Nothing is auto-sorted anymore: the distinct one-offs get their
+            # own approval window first, then the duplicate groups. HEIC files
+            # (passthrough) can't be rendered here, so they're left untouched in
+            # the source folder and just reported at the end.
+            self.heic_left = len(result.passthrough)
             self.queue = result.groups
             self.deferred = []
             self.final_pass = False
             self.undecided_count = 0
             self.index = 0
             self.history = []
-            if not self.queue:
-                self._show_done()
-            else:
+            if result.singletons:
+                self.phase = "distinct"
+                self._show_distinct()
+            elif self.queue:
+                self.phase = "groups"
                 self._show_group()
+            else:
+                self._show_done()
 
         # -- review page --
         def _show_group(self):
+            self.phase = "groups"
             group = self.queue[self.index]
             self.tiles = []
             self.active_index = 0
@@ -1073,8 +1086,8 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             hint = QLabel(
                 "Hover or ← → to preview · click (or Space) to ✓ the ones to "
                 "keep, then “Keep selected” · double-click keeps just one · "
-                "type a name first if you like.  "
-                f"Auto-sorted so far: {self.auto_count}.")
+                "Delete sends the whole group to backup · "
+                "type a name first if you like.")
             hint.setObjectName("subtitle")
             hint.setWordWrap(True)
             lay.addWidget(header)
@@ -1083,8 +1096,12 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             # big preview pane on top (reuses cached thumbnails — instant switch)
             preview_host = QWidget()
             preview_host.setObjectName("preview")
+            self.preview_host = preview_host
+            # 3px border always present (transparent when idle) so toggling the
+            # green "this one's a keeper" glow never nudges the layout.
             preview_host.setStyleSheet(
-                "#preview { background:#15161a; border-radius:12px; }")
+                "#preview { background:#15161a; border-radius:12px;"
+                " border:3px solid transparent; }")
             pv = QVBoxLayout(preview_host)
             pv.setContentsMargins(10, 10, 10, 6)
             pv.setSpacing(4)
@@ -1171,6 +1188,157 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.stack.insertWidget(idx, page)
             self.stack.setCurrentWidget(page)
 
+        def _show_current(self):
+            """Rebuild whichever review window the current phase calls for
+            (used after an undo, which restores the phase from history)."""
+            if self.phase == "distinct":
+                self._show_distinct()
+            else:
+                self._show_group()
+
+        # -- distinct one-offs page (runs before the duplicate groups) --
+        def _show_distinct(self):
+            self.phase = "distinct"
+            singletons = self.result.singletons if self.result else []
+            self.tiles = []
+            self.active_index = 0
+            # Everything starts favorited; Space un-favorites.
+            self.selected = {fp.path for fp in singletons}
+            self.name_edit = None   # distinct photos keep their original names
+
+            page = QWidget()
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(24, 14, 24, 14)
+            lay.setSpacing(8)
+
+            header = QLabel(
+                f"Distinct photos — not part of any group  ·  "
+                f"{len(singletons)} photos")
+            header.setObjectName("header")
+            hint = QLabel(
+                "These are one-off shots. They're all set to favorite (→ best) "
+                "by default. Hover or ← → to preview · Space to un-favorite the "
+                "ones you don't want · Enter (or “Save favorites”) saves — "
+                "un-favorited photos go to backup.")
+            hint.setObjectName("subtitle")
+            hint.setWordWrap(True)
+            lay.addWidget(header)
+            lay.addWidget(hint)
+
+            preview_host = QWidget()
+            preview_host.setObjectName("preview")
+            self.preview_host = preview_host
+            preview_host.setStyleSheet(
+                "#preview { background:#15161a; border-radius:12px;"
+                " border:3px solid transparent; }")
+            pv = QVBoxLayout(preview_host)
+            pv.setContentsMargins(10, 10, 10, 6)
+            pv.setSpacing(4)
+            self.preview_img = ScalingImage(QPixmap())
+            pv.addWidget(self.preview_img, 1)
+            self.preview_caption = QLabel("")
+            self.preview_caption.setAlignment(Qt.AlignCenter)
+            self.preview_caption.setStyleSheet(
+                "color:#c7c7cf; font-size:13px; font-weight:600;")
+            pv.addWidget(self.preview_caption)
+            lay.addWidget(preview_host, 3)
+
+            grid_host = QWidget()
+            grid = QGridLayout(grid_host)
+            grid.setSpacing(10)
+            grid.setContentsMargins(0, 0, 0, 0)
+            cols = max(min(len(singletons), 5), 1)
+            rows = (len(singletons) + cols - 1) // cols
+            for i, fp in enumerate(singletons):
+                pm = QPixmap(str(fp.thumb_path) if fp.thumb_path
+                             else str(fp.path))
+                tile = ThumbTile(fp, i + 1, pm, self._activate_fp,
+                                 self._toggle_fp, lambda fp: None)
+                tile.set_selected(True)
+                self.tiles.append(tile)
+                grid.addWidget(tile, i // cols, i % cols)
+            for c in range(cols):
+                grid.setColumnStretch(c, 1)
+            for r in range(rows):
+                grid.setRowStretch(r, 1)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(grid_host)
+            lay.addWidget(scroll, 1)
+
+            btn_row = QHBoxLayout()
+            self.keep_btn = QPushButton("Save favorites → best")
+            self.keep_btn.setObjectName("primary")
+            self.keep_btn.clicked.connect(self._commit_distinct)
+            fav_all = QPushButton("Favorite all")
+            fav_all.clicked.connect(self._distinct_favorite_all)
+            unfav_all = QPushButton("Unfavorite all")
+            unfav_all.clicked.connect(self._distinct_unfavorite_all)
+            self.undo_btn = QPushButton("Undo last pick")
+            self.undo_btn.clicked.connect(self._undo_last)
+            self.undo_btn.setEnabled(bool(self.history))
+            btn_row.addWidget(self.keep_btn)
+            btn_row.addWidget(fav_all)
+            btn_row.addWidget(unfav_all)
+            btn_row.addStretch()
+            btn_row.addWidget(self.undo_btn)
+            lay.addLayout(btn_row)
+
+            self._swap_review_page(page)
+            self._refresh_keep_btn()
+            self._set_active(0)
+            page.setFocusPolicy(Qt.StrongFocus)
+            page.setFocus()
+
+        def _distinct_favorite_all(self):
+            self.selected = {t.fp.path for t in self.tiles}
+            for t in self.tiles:
+                t.set_selected(True)
+            self._refresh_keep_btn()
+            self._update_preview_glow()
+
+        def _distinct_unfavorite_all(self):
+            self.selected = set()
+            for t in self.tiles:
+                t.set_selected(False)
+            self._refresh_keep_btn()
+            self._update_preview_glow()
+
+        def _commit_distinct(self):
+            singletons = self.result.singletons if self.result else []
+            keepers = [fp for fp in singletons if fp.path in self.selected]
+            backups = [fp for fp in singletons if fp.path not in self.selected]
+
+            def do():
+                for fp in keepers:
+                    self.mover.promote_to_best(fp.path)
+                for fp in backups:
+                    self.mover.send_to_backup(fp.path)
+                self.best_count += len(keepers)
+                self.backup_count += len(backups)
+            self._record_decision("distinct", None, do)
+            # On to the duplicate groups (or straight to done if there are none).
+            self.phase = "groups"
+            self.queue = self.result.groups if self.result else []
+            self.deferred = []
+            self.final_pass = False
+            self.index = 0
+            if self.queue:
+                self._show_group()
+            else:
+                self._show_done()
+
+        def _update_preview_glow(self):
+            """Green glow on the big preview when the shown photo is a keeper."""
+            if self.preview_host is None:
+                return
+            fp = self._active_fp()
+            glow = fp is not None and fp.path in self.selected
+            border = "#2ecc71" if glow else "transparent"
+            self.preview_host.setStyleSheet(
+                "#preview { background:#15161a; border-radius:12px;"
+                f" border:3px solid {border}; }}")
+
         def _set_active(self, i: int):
             if not self.tiles:
                 return
@@ -1182,7 +1350,9 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             n = len(self.tiles)
             self.preview_caption.setText(
                 f"#{self.active_index + 1} of {n}  ·  {active.fp.path.name}")
-            self._update_name_preview(self.name_edit.text())
+            if self.name_edit is not None:
+                self._update_name_preview(self.name_edit.text())
+            self._update_preview_glow()
 
         def _activate_fp(self, fp: Fingerprint):
             for i, t in enumerate(self.tiles):
@@ -1200,11 +1370,18 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             for t in self.tiles:
                 t.set_selected(t.fp.path in self.selected)
             self._refresh_keep_btn()
+            self._update_preview_glow()
 
         def _refresh_keep_btn(self):
             if self.keep_btn is None:
                 return
             n = len(self.selected)
+            if self.phase == "distinct":
+                # Enter always saves here (even with nothing favorited — that
+                # just sends them all to backup), so the button stays enabled.
+                self.keep_btn.setText(f"Save favorites ({n}) → best")
+                self.keep_btn.setEnabled(True)
+                return
             self.keep_btn.setText(
                 f"Keep selected ({n}) → best" if n else "Keep selected → best")
             self.keep_btn.setEnabled(n > 0)
@@ -1219,6 +1396,8 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             return None
 
         def _update_name_preview(self, text: str):
+            if self.name_edit is None:
+                return              # no name box on the distinct page
             fp = self._active_fp()
             if not fp:
                 self.name_preview.setText("")
@@ -1226,9 +1405,9 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             stem = sanitize_name(text) or fp.path.stem
             self.name_preview.setText(f"→ {stem}{fp.path.suffix}")
 
-        def _record_decision(self, kind: str, group: Group, do_moves):
+        def _record_decision(self, kind: str, group, do_moves):
             """Snapshot state, run the move(s), and push an undo entry."""
-            state = (self.index, self.final_pass, list(self.queue),
+            state = (self.phase, self.index, self.final_pass, list(self.queue),
                      list(self.deferred), self.best_count, self.backup_count,
                      self.undecided_count)
             before = len(self.mover._records)
@@ -1243,7 +1422,11 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 self._commit_tile(fp)
 
         def _commit_enter(self):
-            # Enter keeps the marked set if any, otherwise the shown photo.
+            # Distinct page: Enter just saves the current favorites.
+            if self.phase == "distinct":
+                self._commit_distinct()
+                return
+            # Groups: Enter keeps the marked set if any, otherwise the shown photo.
             if self.selected:
                 self._commit_selected()
             else:
@@ -1271,7 +1454,9 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self._commit_selected()
 
         def _commit_tile(self, fp: Fingerprint):
-            # Pick this as the keeper and save immediately.
+            # Pick this as the keeper and save immediately (groups only).
+            if self.phase != "groups":
+                return
             group = self.queue[self.index]
             name = self.name_edit.text()
 
@@ -1308,14 +1493,14 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 return
             entry = self.history.pop()
             errs = self.mover.undo_moves(entry["moves"])
-            (self.index, self.final_pass, self.queue, self.deferred,
-             self.best_count, self.backup_count,
+            (self.phase, self.index, self.final_pass, self.queue,
+             self.deferred, self.best_count, self.backup_count,
              self.undecided_count) = entry["state"]
             if errs:
                 QMessageBox.warning(
                     self, "Undo", "Some files couldn't be put back:\n"
                     + "\n".join(errs[:10]))
-            self._show_group()
+            self._show_current()
 
         def _advance(self):
             self.index += 1
@@ -1348,13 +1533,19 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                     if fp is not None:
                         self._toggle_fp(fp)
                     return True
+                if (key in (Qt.Key_Delete, Qt.Key_Backspace)
+                        and not name_focused and self.phase == "groups"):
+                    # Dump the whole group to backup. Groups only — in the
+                    # distinct window this would nuke every one-off photo.
+                    self._all_to_backup()
+                    return True
                 if key in (Qt.Key_Return, Qt.Key_Enter):
                     self._commit_enter()
                     return True
                 if key == Qt.Key_Escape:
                     self.review_page.setFocus()  # arrows resume; keep the text
                     return True
-                if not name_focused:
+                if not name_focused and self.name_edit is not None:
                     text = event.text()
                     if text and text.isprintable() and text.strip():
                         # "Just start typing" to name the keeper.
@@ -1374,10 +1565,12 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             errors = self.result.errors if self.result else []
             failures = self.mover.failures if self.mover else []
             lines = [
-                f"{self.best_count} in “best photos”  "
-                f"({self.auto_count} auto-sorted)",
+                f"{self.best_count} in “best photos”",
                 f"{self.backup_count} in “backup photos”",
             ]
+            if self.heic_left:
+                lines.append(f"{self.heic_left} HEIC left in the folder "
+                             "(can't preview those here)")
             if self.undecided_count:
                 lines.append(f"{self.undecided_count} left undecided "
                              "(still in the folder)")
@@ -1436,7 +1629,9 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.deferred = []
             self.final_pass = False
             self.index = 0
-            self.auto_count = self.best_count = self.backup_count = 0
+            self.phase = "distinct"
+            self.best_count = self.backup_count = 0
+            self.heic_left = 0
             self.undecided_count = 0
             self.history = []
             self.mover = None
