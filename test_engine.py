@@ -74,6 +74,42 @@ def test_group_sorted_by_time():
     assert groups[0].members[0].path.name == "e.jpg"
 
 
+def _color_fp(name, aspect):
+    """A fingerprint whose pHash/dHash are deliberately far apart but whose
+    colour signals are identical — i.e. only the wider scene rule can group it."""
+    import numpy as np
+    rng = np.random.default_rng(0)
+    layout = rng.standard_normal(ds.COLOR_LAYOUT_GRID ** 2 * 3).astype("float32")
+    hist = np.abs(rng.standard_normal(128)).astype("float32")
+    hist /= hist.sum()
+    return ds.Fingerprint(Path(name), 0, 0, None,
+                          color_layout=layout, color_hist=hist, aspect=aspect)
+
+
+def test_scene_rule_groups_when_phash_far_but_colour_matches():
+    a = _color_fp("a.jpg", aspect=0.67)          # portrait
+    b = _color_fp("b.jpg", aspect=0.67)          # portrait, same colours
+    # pHash distance is 0 here, so force it far to prove the colour rule carries:
+    b = ds.Fingerprint(b.path, (1 << 60) - 1, (1 << 60) - 1, None,
+                       color_layout=b.color_layout, color_hist=b.color_hist,
+                       aspect=b.aspect)
+    assert ds.fingerprint_distance(a, b) > ds.BURST_DISTANCE
+    assert ds.scene_similar(a, b)
+    groups = ds.group_fingerprints([a, b], threshold=ds.BURST_DISTANCE)
+    assert len(groups) == 1 and len(groups[0].members) == 2
+
+
+def test_orientation_guard_blocks_cross_orientation_merge():
+    a = _color_fp("a.jpg", aspect=0.67)          # portrait
+    b = _color_fp("b.jpg", aspect=1.78)          # landscape, identical colours
+    b = ds.Fingerprint(b.path, (1 << 60) - 1, (1 << 60) - 1, None,
+                       color_layout=b.color_layout, color_hist=b.color_hist,
+                       aspect=b.aspect)
+    assert not ds.scene_similar(a, b)            # orientation mismatch blocks it
+    groups = ds.group_fingerprints([a, b], threshold=ds.BURST_DISTANCE)
+    assert len(groups) == 2                       # stayed separate
+
+
 # ---- real photos: similar pair groups, different pair doesn't -------------
 
 @pytest.mark.skipif(not RICKSHAW.exists(), reason="sample photos not present")
@@ -145,6 +181,30 @@ def test_all_to_backup_moves_every_member(tmp_path):
     best = tmp_path / ds.BEST_DIR_NAME
     assert not best.exists() or list(best.iterdir()) == []  # nothing promoted
     assert mover.failures == []
+
+
+def test_apply_multi_decision_keeps_several_and_backs_up_rest(tmp_path):
+    """Multi-keep: several members -> best (shared name auto-suffixed), rest ->
+    backup; the whole decision reverses cleanly."""
+    for name in ("a.jpg", "b.jpg", "c.jpg", "d.jpg"):
+        (tmp_path / name).write_text(name)
+    originals = {p.name for p in tmp_path.iterdir() if p.is_file()}
+    mover = ds.FileMover(tmp_path)
+    members = [ds.Fingerprint(tmp_path / n, 0, 0, None)
+               for n in ("a.jpg", "b.jpg", "c.jpg", "d.jpg")]
+    keepers = [members[0], members[2]]
+    mover.apply_multi_decision(members, keepers, new_name="best shot")
+
+    best = tmp_path / ds.BEST_DIR_NAME
+    backup = tmp_path / ds.BACKUP_DIR_NAME
+    assert (best / "best_shot.jpg").exists()
+    assert (best / "best_shot_2.jpg").exists()      # shared name, auto-suffixed
+    assert sorted(p.name for p in backup.iterdir()) == ["b.jpg", "d.jpg"]
+
+    restored, errors = ds.undo_last_run(tmp_path)
+    assert errors == [] and restored == 4
+    assert {p.name for p in tmp_path.iterdir() if p.is_file()} == originals
+    assert not best.exists() and not backup.exists()
 
 
 def test_undo_moves_reverses_one_decision_and_trims_log(tmp_path):

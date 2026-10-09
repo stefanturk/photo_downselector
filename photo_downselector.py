@@ -38,10 +38,20 @@ HASHABLE_EXTS = {".jpg", ".jpeg", ".png"}
 PASSTHROUGH_EXTS = {".heic", ".heif"}
 ALL_IMAGE_EXTS = HASHABLE_EXTS | PASSTHROUGH_EXTS
 
-# Similarity threshold bounds (combined pHash + dHash Hamming distance).
-THRESHOLD_STRICT = 6
-THRESHOLD_LOOSE = 20
-THRESHOLD_DEFAULT = 14
+# Grouping, rule 1 — near-identical "burst" frames: combined pHash + dHash
+# Hamming distance at or below this joins a group.
+BURST_DISTANCE = 16
+THRESHOLD_DEFAULT = BURST_DISTANCE  # kept as the name engine callers/tests use
+
+# Grouping, rule 2 — "same scene, subject moved/re-framed": perceptual hashes
+# miss these (the luminance layout shifts when the subject moves), so we add a
+# colour signal gated by matching orientation. Two images also group when their
+# coarse colour layout AND colour histogram both correlate above these cutoffs.
+# Tuned to lean wide on the real Rickshaw "Duplicates" sets without pulling in
+# unrelated shots; over-grouping is cheap now that you multi-select the keepers.
+SCENE_LAYOUT_MIN = 0.60   # coarse RGB layout correlation (COLOR_LAYOUT_GRID²·3)
+SCENE_HIST_MIN = 0.50     # HSV histogram correlation
+COLOR_LAYOUT_GRID = 12    # downscale edge for the coarse colour-layout vector
 
 HASH_THUMB_SIZE = 256   # downscale target before hashing
 DISPLAY_THUMB_SIZE = 1000  # cached thumbnail long edge for the grid
@@ -126,6 +136,12 @@ class Fingerprint:
     taken: Optional[datetime]  # EXIF capture time, if any
     thumb_path: Optional[Path] = None  # cached display thumbnail
     error: Optional[str] = None
+    # Colour signals for the wider "same scene" rule. Optional so synthetic
+    # fingerprints (tests) and legacy caches without them still work — when
+    # absent, only the pHash burst rule applies.
+    color_layout: Optional["object"] = None  # coarse RGB layout (np.float32[])
+    color_hist: Optional["object"] = None    # HSV histogram (np.float32[])
+    aspect: Optional[float] = None           # width / height
 
 
 def _hamming(a: int, b: int) -> int:
@@ -135,6 +151,49 @@ def _hamming(a: int, b: int) -> int:
 def fingerprint_distance(a: Fingerprint, b: Fingerprint) -> int:
     """Combined pHash + dHash Hamming distance between two fingerprints."""
     return _hamming(a.phash, b.phash) + _hamming(a.dhash, b.dhash)
+
+
+def _layout_corr(a, b) -> float:
+    """Correlation of two coarse colour-layout vectors (already z-normalized,
+    so a mean-of-products is their Pearson correlation)."""
+    import numpy as np
+    return float(np.dot(a, b) / len(a))
+
+
+def _hist_corr(a, b) -> float:
+    """Pearson correlation of two colour histograms."""
+    import numpy as np
+    am, bm = a - a.mean(), b - b.mean()
+    denom = float(np.linalg.norm(am) * np.linalg.norm(bm)) + 1e-6
+    return float(np.dot(am, bm) / denom)
+
+
+def _orientation(aspect: Optional[float]) -> Optional[str]:
+    if aspect is None:
+        return None
+    if 0.8 <= aspect <= 1.25:
+        return "sq"            # square-ish; matches either portrait or landscape
+    return "land" if aspect > 1.25 else "port"
+
+
+def _same_orientation(a: Fingerprint, b: Fingerprint) -> bool:
+    oa, ob = _orientation(a.aspect), _orientation(b.aspect)
+    if oa is None or ob is None:
+        return True            # unknown aspect: don't block on orientation
+    return oa == "sq" or ob == "sq" or oa == ob
+
+
+def scene_similar(a: Fingerprint, b: Fingerprint) -> bool:
+    """Wider "same scene, subject moved" rule: both colour signals correlate
+    above their cutoffs AND the orientation matches. Returns False whenever
+    either fingerprint lacks colour data (so the burst rule alone decides)."""
+    if (a.color_layout is None or b.color_layout is None
+            or a.color_hist is None or b.color_hist is None):
+        return False
+    if not _same_orientation(a, b):
+        return False
+    return (_layout_corr(a.color_layout, b.color_layout) >= SCENE_LAYOUT_MIN
+            and _hist_corr(a.color_hist, b.color_hist) >= SCENE_HIST_MIN)
 
 
 class Fingerprinter:
@@ -182,9 +241,13 @@ class Fingerprinter:
             # as large as the current display size. Otherwise fall through to
             # regenerate it (the hashes come out identical, so this only costs a
             # one-time decode after a DISPLAY_THUMB_SIZE bump).
+            has_color = ("layout" in cached and "hist" in cached
+                         and "aspect" in cached)
             thumb_ok = (thumb is not None and thumb.exists()
-                        and cached.get("thumb_size", 0) >= DISPLAY_THUMB_SIZE)
+                        and cached.get("thumb_size", 0) >= DISPLAY_THUMB_SIZE
+                        and has_color)
             if thumb_ok:
+                import numpy as np
                 taken = (datetime.fromisoformat(cached["taken"])
                          if cached.get("taken") else None)
                 return Fingerprint(
@@ -193,6 +256,9 @@ class Fingerprinter:
                     int(cached["dhash"], 16),
                     taken,
                     thumb_path=thumb,
+                    color_layout=np.asarray(cached["layout"], dtype=np.float32),
+                    color_hist=np.asarray(cached["hist"], dtype=np.float32),
+                    aspect=cached.get("aspect"),
                 )
 
         return self._compute(path, key)
@@ -200,12 +266,15 @@ class Fingerprinter:
     def _compute(self, path: Path, key: str) -> Fingerprint:
         # Lazy heavy imports.
         import imagehash
+        import numpy as np
         from PIL import Image, ImageOps
 
         try:
             with Image.open(path) as im:
                 im = ImageOps.exif_transpose(im)
                 taken = _read_exif_datetime(im)
+                w, h = im.size
+                aspect = (w / h) if h else 1.0
 
                 # Hash off a grayscale, normalized downscale so exposure/color
                 # shifts don't break matches.
@@ -214,8 +283,13 @@ class Fingerprinter:
                 phash = imagehash.phash(hash_src)
                 dhash = imagehash.dhash(hash_src)
 
+                # Colour signals for the wider "same scene" rule.
+                rgb = im.convert("RGB")
+                layout = _compute_color_layout(rgb, np)
+                hist = _compute_color_hist(im, np)
+
                 # Display thumbnail (color), cached to disk.
-                thumb = im.convert("RGB")
+                thumb = rgb.copy()
                 thumb.thumbnail((DISPLAY_THUMB_SIZE, DISPLAY_THUMB_SIZE))
                 thumb_path = self.cache_dir / (
                     _safe_cache_filename(path) + ".jpg")
@@ -232,10 +306,14 @@ class Fingerprinter:
             "taken": taken.isoformat() if taken else None,
             "thumb": str(thumb_path),
             "thumb_size": DISPLAY_THUMB_SIZE,
+            "layout": layout.tolist(),
+            "hist": hist.tolist(),
+            "aspect": aspect,
         }
         self._save_index()
         return Fingerprint(path, phash_int, dhash_int, taken,
-                           thumb_path=thumb_path)
+                           thumb_path=thumb_path, color_layout=layout,
+                           color_hist=hist, aspect=aspect)
 
 
 def _safe_cache_filename(path: Path) -> str:
@@ -243,6 +321,26 @@ def _safe_cache_filename(path: Path) -> str:
     import hashlib
     digest = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:16]
     return f"{path.stem}_{digest}"
+
+
+def _compute_color_layout(rgb_image, np):
+    """Coarse spatial colour signature: a tiny RGB grid, z-normalized so overall
+    brightness/contrast cancel out. Robust to a subject moving within the frame
+    while still separating different compositions."""
+    small = rgb_image.resize((COLOR_LAYOUT_GRID, COLOR_LAYOUT_GRID))
+    v = np.asarray(small, dtype=np.float32).reshape(-1)
+    return (v - v.mean()) / (v.std() + 1e-6)
+
+
+def _compute_color_hist(image, np):
+    """Normalized HSV histogram (8×4×4 bins) — the scene's colour palette,
+    independent of where things sit in the frame."""
+    hsv = np.asarray(image.convert("HSV").resize((128, 128)),
+                     dtype=np.float32).reshape(-1, 3)
+    hist = np.histogramdd(
+        hsv, bins=(8, 4, 4),
+        range=((0, 255), (0, 255), (0, 255)))[0].reshape(-1)
+    return (hist / (hist.sum() + 1e-6)).astype(np.float32)
 
 
 def _read_exif_datetime(im) -> Optional[datetime]:
@@ -308,15 +406,18 @@ class _UnionFind:
 def group_fingerprints(fps: list[Fingerprint], threshold: int) -> list[Group]:
     """Cluster fingerprints into groups of the same shot via union-find.
 
-    Two images join the same group when their combined pHash+dHash distance is
-    <= threshold. Groups are returned sorted by capture time; members within a
-    group are likewise sorted (missing times sort last).
+    Two images join the same group when they are either near-identical burst
+    frames (combined pHash+dHash distance <= threshold) or the wider colour-based
+    scene_similar() rule links them (same scene, subject moved/re-framed). Groups
+    are returned sorted by capture time; members within a group are likewise
+    sorted (missing times sort last).
     """
     valid = [fp for fp in fps if fp.error is None]
     uf = _UnionFind(len(valid))
     for i in range(len(valid)):
         for j in range(i + 1, len(valid)):
-            if fingerprint_distance(valid[i], valid[j]) <= threshold:
+            if (fingerprint_distance(valid[i], valid[j]) <= threshold
+                    or scene_similar(valid[i], valid[j])):
                 uf.union(i, j)
 
     buckets: dict[int, list[Fingerprint]] = {}
@@ -382,6 +483,19 @@ class FileMover:
         self.promote_to_best(chosen.path, new_name)
         for fp in members:
             if fp.path != chosen.path:
+                self.send_to_backup(fp.path)
+
+    def apply_multi_decision(self, members: list[Fingerprint],
+                             keepers: list[Fingerprint],
+                             new_name: str = "") -> None:
+        """Each keeper -> best (optional shared name; unique_destination auto-
+        suffixes so a typed name becomes name, name_2, …); all other members ->
+        backup. Promote keepers first so they claim the nicely-named slots."""
+        keeper_paths = {k.path for k in keepers}
+        for k in keepers:
+            self.promote_to_best(k.path, new_name)
+        for fp in members:
+            if fp.path not in keeper_paths:
                 self.send_to_backup(fp.path)
 
     def apply_all_to_backup(self, members: list[Fingerprint]) -> None:
@@ -567,7 +681,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
     from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QStackedWidget, QWidget, QVBoxLayout,
-        QHBoxLayout, QLabel, QPushButton, QFileDialog, QProgressBar, QSlider,
+        QHBoxLayout, QLabel, QPushButton, QFileDialog, QProgressBar,
         QLineEdit, QScrollArea, QGridLayout, QFrame, QSizePolicy,
         QMessageBox,
     )
@@ -591,10 +705,6 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                    height: 10px; text-align: center; }
     QProgressBar::chunk { background: #4c8bf5; border-radius: 6px; }
     QScrollArea { border: none; }
-    QSlider::groove:horizontal { height: 6px; background: #3a3b44;
-                                 border-radius: 3px; }
-    QSlider::handle:horizontal { background: #4c8bf5; width: 18px;
-                                 margin: -7px 0; border-radius: 9px; }
     """
 
     # ---- background worker ----------------------------------------------
@@ -658,14 +768,16 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
         commits it as the keeper."""
 
         def __init__(self, fp: Fingerprint, number: int, pixmap: QPixmap,
-                     on_activate, on_commit):
+                     on_activate, on_toggle, on_commit):
             super().__init__()
             self.fp = fp
             self.number = number
             self.pixmap = pixmap          # cached thumbnail, shared with preview
             self.on_activate = on_activate
+            self.on_toggle = on_toggle    # single-click: mark/unmark as a keeper
             self.on_commit = on_commit
-            self.active = False
+            self.active = False           # preview target (blue glow)
+            self.selected = False         # marked to keep (green ✓)
             self.setObjectName("tile")
             self.setFocusPolicy(Qt.NoFocus)       # don't steal name-box focus
             self.setMouseTracking(True)
@@ -685,6 +797,13 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             badge_row.addWidget(self.badge)
             badge_row.addStretch()
+            self.check = QLabel("✓")
+            self.check.setObjectName("check")
+            self.check.setAlignment(Qt.AlignCenter)
+            self.check.setFixedSize(26, 26)
+            self.check.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self.check.setVisible(False)
+            badge_row.addWidget(self.check)
             lay.addLayout(badge_row)
 
             if pixmap.isNull():
@@ -698,16 +817,27 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 lay.addWidget(self.img, 1)
 
         def _update_style(self):
+            # Blue border = preview target; green fill + ✓ = marked to keep.
             border = "#4c8bf5" if self.active else "transparent"
-            bg = "#26324a" if self.active else "#2a2b33"
+            if self.selected:
+                bg = "#214a30"                       # green keep tint
+            else:
+                bg = "#26324a" if self.active else "#2a2b33"
             self.setStyleSheet(
                 f"#tile {{ background:{bg}; border:3px solid {border};"
                 f" border-radius:10px; }}"
                 " QLabel#badge { background:#4c8bf5; color:white;"
-                " font-size:13px; font-weight:600; border-radius:13px; }")
+                " font-size:13px; font-weight:600; border-radius:13px; }"
+                " QLabel#check { background:#2ecc71; color:white;"
+                " font-size:15px; font-weight:700; border-radius:13px; }")
 
         def set_active(self, val: bool):
             self.active = val
+            self._update_style()
+
+        def set_selected(self, val: bool):
+            self.selected = val
+            self.check.setVisible(val)
             self._update_style()
 
         def enterEvent(self, event):
@@ -716,7 +846,8 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.on_activate(self.fp)
 
         def mousePressEvent(self, event):
-            self.on_activate(self.fp)
+            # Single-click marks/unmarks this photo as a keeper.
+            self.on_toggle(self.fp)
 
         def mouseDoubleClickEvent(self, event):
             self.on_commit(self.fp)
@@ -731,7 +862,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.setCentralWidget(self.stack)
 
             self.folder: Optional[Path] = None
-            self.threshold = THRESHOLD_DEFAULT
+            self.threshold = BURST_DISTANCE
             self.mover: Optional[FileMover] = None
             self.result: Optional[AnalyzeResult] = None
             self.worker: Optional[AnalyzeWorker] = None
@@ -745,6 +876,8 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.undecided_count = 0
             self.active_index = 0
             self.tiles: list[ThumbTile] = []
+            self.selected: set = set()      # paths marked to keep in this group
+            self.keep_btn: Optional[QPushButton] = None
             self.history: list[dict] = []   # step-back undo stack
             self.name_edit: Optional[QLineEdit] = None
 
@@ -783,23 +916,6 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             pick = QPushButton("Choose photo folder…")
             pick.clicked.connect(self._choose_folder)
 
-            slider_row = QHBoxLayout()
-            slabel = QLabel("Grouping:")
-            self.slider = QSlider(Qt.Horizontal)
-            self.slider.setMinimum(THRESHOLD_STRICT)
-            self.slider.setMaximum(THRESHOLD_LOOSE)
-            self.slider.setValue(THRESHOLD_DEFAULT)
-            self.slider_value = QLabel("balanced")
-            self.slider_value.setObjectName("subtitle")
-            self.slider.valueChanged.connect(self._slider_changed)
-            slider_row.addWidget(slabel)
-            slider_row.addWidget(self.slider, 1)
-            slider_row.addWidget(self.slider_value)
-            slider_hint = QLabel("← stricter (only near-identical)        "
-                                 "looser (merge more) →")
-            slider_hint.setObjectName("subtitle")
-            slider_hint.setStyleSheet("color:#80808a; font-size:11px;")
-
             self.start_btn = QPushButton("Start")
             self.start_btn.setObjectName("primary")
             self.start_btn.setEnabled(False)
@@ -810,22 +926,10 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             lay.addSpacing(18)
             lay.addWidget(pick)
             lay.addWidget(self.folder_label)
-            lay.addSpacing(18)
-            lay.addLayout(slider_row)
-            lay.addWidget(slider_hint)
             lay.addSpacing(24)
             lay.addWidget(self.start_btn)
             lay.addStretch()
             return page
-
-        def _slider_changed(self, val: int):
-            self.threshold = val
-            if val <= THRESHOLD_STRICT + 2:
-                self.slider_value.setText("strict")
-            elif val >= THRESHOLD_LOOSE - 2:
-                self.slider_value.setText("loose")
-            else:
-                self.slider_value.setText("balanced")
 
         def _choose_folder(self):
             path = QFileDialog.getExistingDirectory(self, "Choose photo folder")
@@ -940,6 +1044,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             group = self.queue[self.index]
             self.tiles = []
             self.active_index = 0
+            self.selected = set()
 
             page = QWidget()
             lay = QVBoxLayout(page)
@@ -952,8 +1057,9 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 f"{len(group.members)} photos{pass_note}")
             header.setObjectName("header")
             hint = QLabel(
-                "Hover or use ← → to preview · Enter or double-click keeps the "
-                "shown photo · type a name first if you like.  "
+                "Hover or ← → to preview · click (or Space) to ✓ the ones to "
+                "keep, then “Keep selected” · double-click keeps just one · "
+                "type a name first if you like.  "
                 f"Auto-sorted so far: {self.auto_count}.")
             hint.setObjectName("subtitle")
             hint.setWordWrap(True)
@@ -988,8 +1094,8 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             for i, fp in enumerate(group.members):
                 pm = QPixmap(str(fp.thumb_path) if fp.thumb_path
                              else str(fp.path))
-                tile = ThumbTile(fp, i + 1, pm,
-                                 self._activate_fp, self._commit_tile)
+                tile = ThumbTile(fp, i + 1, pm, self._activate_fp,
+                                 self._toggle_fp, self._commit_tile)
                 self.tiles.append(tile)
                 grid.addWidget(tile, i // cols, i % cols)
             for c in range(cols):
@@ -1007,7 +1113,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.name_edit.setPlaceholderText(
                 "Optional name, e.g. 'stefan guitar' (blank = keep original)")
             self.name_edit.textChanged.connect(self._update_name_preview)
-            self.name_edit.returnPressed.connect(self._commit_active)
+            self.name_edit.returnPressed.connect(self._commit_enter)
             self.name_preview = QLabel("")
             self.name_preview.setObjectName("subtitle")
             controls.addWidget(self.name_edit, 1)
@@ -1015,9 +1121,11 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             lay.addLayout(controls)
 
             btn_row = QHBoxLayout()
-            keep = QPushButton("Keep this one")
-            keep.setObjectName("primary")
-            keep.clicked.connect(self._commit_active)
+            self.keep_btn = QPushButton("Keep selected → best")
+            self.keep_btn.setObjectName("primary")
+            self.keep_btn.clicked.connect(self._commit_selected)
+            keep_all = QPushButton("Keep all → best")
+            keep_all.clicked.connect(self._keep_all)
             backups = QPushButton("None — send all to backups")
             backups.clicked.connect(self._all_to_backup)
             later = QPushButton("Can't decide yet")
@@ -1025,7 +1133,8 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.undo_btn = QPushButton("Undo last pick")
             self.undo_btn.clicked.connect(self._undo_last)
             self.undo_btn.setEnabled(bool(self.history))
-            btn_row.addWidget(keep)
+            btn_row.addWidget(self.keep_btn)
+            btn_row.addWidget(keep_all)
             btn_row.addWidget(backups)
             btn_row.addWidget(later)
             btn_row.addStretch()
@@ -1033,6 +1142,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             lay.addLayout(btn_row)
 
             self._swap_review_page(page)
+            self._refresh_keep_btn()
             self._set_active(0)
             # Focus the page (not the name box) so arrows/Enter work at once;
             # typing still routes to the name box via the event filter.
@@ -1066,6 +1176,25 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                     self._set_active(i)
                     return
 
+        def _toggle_fp(self, fp: Fingerprint):
+            # Mark/unmark a photo as a keeper; also preview it.
+            self._activate_fp(fp)
+            if fp.path in self.selected:
+                self.selected.discard(fp.path)
+            else:
+                self.selected.add(fp.path)
+            for t in self.tiles:
+                t.set_selected(t.fp.path in self.selected)
+            self._refresh_keep_btn()
+
+        def _refresh_keep_btn(self):
+            if self.keep_btn is None:
+                return
+            n = len(self.selected)
+            self.keep_btn.setText(
+                f"Keep selected ({n}) → best" if n else "Keep selected → best")
+            self.keep_btn.setEnabled(n > 0)
+
         def _nav(self, step: int):
             if self.tiles:
                 self._set_active(self.active_index + step)
@@ -1098,6 +1227,34 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             fp = self._active_fp()
             if fp is not None:
                 self._commit_tile(fp)
+
+        def _commit_enter(self):
+            # Enter keeps the marked set if any, otherwise the shown photo.
+            if self.selected:
+                self._commit_selected()
+            else:
+                self._commit_active()
+
+        def _commit_selected(self):
+            if not self.selected:
+                return
+            group = self.queue[self.index]
+            keepers = [m for m in group.members if m.path in self.selected]
+            if not keepers:
+                return
+            name = self.name_edit.text()
+
+            def do():
+                self.mover.apply_multi_decision(group.members, keepers, name)
+                self.best_count += len(keepers)
+                self.backup_count += len(group.members) - len(keepers)
+            self._record_decision("keep", group, do)
+            self._advance()
+
+        def _keep_all(self):
+            group = self.queue[self.index]
+            self.selected = {m.path for m in group.members}
+            self._commit_selected()
 
         def _commit_tile(self, fp: Fingerprint):
             # Pick this as the keeper and save immediately.
@@ -1172,8 +1329,13 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 if key in (Qt.Key_Left, Qt.Key_Right) and not name_focused:
                     self._nav(-1 if key == Qt.Key_Left else 1)
                     return True
+                if key == Qt.Key_Space and not name_focused:
+                    fp = self._active_fp()
+                    if fp is not None:
+                        self._toggle_fp(fp)
+                    return True
                 if key in (Qt.Key_Return, Qt.Key_Enter):
-                    self._commit_active()
+                    self._commit_enter()
                     return True
                 if key == Qt.Key_Escape:
                     self.review_page.setFocus()  # arrows resume; keep the text
@@ -1274,6 +1436,32 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
     return app.exec()
 
 
+def _reexec_in_venv_if_needed() -> None:
+    """Make `python3 photo_downselector.py` work from any interpreter.
+
+    The GUI needs PySide6. If it isn't importable (e.g. launched with the bare
+    system python3 instead of the project's venv), relaunch this same script
+    under `.venv/bin/python`, which has it installed. No-op once PySide6 is
+    present, and guarded against looping if we're already the venv python.
+    """
+    import importlib.util
+    if importlib.util.find_spec("PySide6") is not None:
+        return  # already running somewhere PySide6 is importable (e.g. the venv)
+    import os
+    if os.environ.get("_PD_REEXECED"):
+        return  # already relaunched once; the venv must be broken — don't loop
+    here = Path(__file__).resolve()
+    venv_py = here.parent / ".venv" / "bin" / "python"
+    # NB: .venv/bin/python often symlinks to the same base interpreter, so a
+    # path comparison can't tell us whether we're "in" the venv — PySide6's
+    # importability (checked above) is the real signal. The sentinel guards the
+    # one case left: a venv that exists but can't supply PySide6.
+    if venv_py.exists():
+        os.environ["_PD_REEXECED"] = "1"
+        os.execv(str(venv_py), [str(venv_py), str(here), *sys.argv[1:]])
+    # No venv to fall back on — let the normal import raise a clear error.
+
+
 if __name__ == "__main__":
     # --undo <folder> as a convenience CLI; otherwise launch the GUI.
     if len(sys.argv) >= 2 and sys.argv[1] == "--undo":
@@ -1283,4 +1471,5 @@ if __name__ == "__main__":
         for e in errs:
             print("  !", e)
         sys.exit(0 if not errs else 1)
+    _reexec_in_venv_if_needed()
     sys.exit(run_gui())
