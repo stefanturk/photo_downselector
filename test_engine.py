@@ -110,6 +110,34 @@ def test_orientation_guard_blocks_cross_orientation_merge():
     assert len(groups) == 2                       # stayed separate
 
 
+def test_scene_rule_time_gap_guard():
+    """Identical colours only group via the scene rule when shot close in time:
+    the time guard stops a shared palette from chaining far-apart shots."""
+    from datetime import datetime, timedelta
+    base = datetime(2026, 10, 1, 21, 0, 0)
+    a = _color_fp("a.jpg", aspect=0.67)
+    a = ds.Fingerprint(a.path, 0, 0, base,
+                       color_layout=a.color_layout, color_hist=a.color_hist,
+                       aspect=a.aspect)
+
+    def near_far(dt_seconds):
+        b = _color_fp("b.jpg", aspect=0.67)
+        return ds.Fingerprint(
+            b.path, (1 << 60) - 1, (1 << 60) - 1,
+            base + timedelta(seconds=dt_seconds),
+            color_layout=b.color_layout, color_hist=b.color_hist,
+            aspect=b.aspect)
+
+    assert ds.scene_similar(a, near_far(5))                  # same burst -> join
+    assert not ds.scene_similar(a, near_far(ds.SCENE_MAX_GAP + 60))  # too far
+    # Missing capture time falls back to colour only (still groups).
+    nt = _color_fp("c.jpg", aspect=0.67)
+    nt = ds.Fingerprint(nt.path, (1 << 60) - 1, (1 << 60) - 1, None,
+                        color_layout=nt.color_layout, color_hist=nt.color_hist,
+                        aspect=nt.aspect)
+    assert ds.scene_similar(a, nt)
+
+
 # ---- real photos: similar pair groups, different pair doesn't -------------
 
 @pytest.mark.skipif(not RICKSHAW.exists(), reason="sample photos not present")

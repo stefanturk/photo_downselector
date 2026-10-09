@@ -46,11 +46,18 @@ THRESHOLD_DEFAULT = BURST_DISTANCE  # kept as the name engine callers/tests use
 # Grouping, rule 2 — "same scene, subject moved/re-framed": perceptual hashes
 # miss these (the luminance layout shifts when the subject moves), so we add a
 # colour signal gated by matching orientation. Two images also group when their
-# coarse colour layout AND colour histogram both correlate above these cutoffs.
-# Tuned to lean wide on the real Rickshaw "Duplicates" sets without pulling in
-# unrelated shots; over-grouping is cheap now that you multi-select the keepers.
+# coarse colour layout AND colour histogram both correlate above these cutoffs
+# AND they were shot within SCENE_MAX_GAP of each other. The colour signal alone
+# overlaps between "same subject moved" and "different shot, shared palette", so
+# on its own it chains unrelated frames across a whole concert into one blob.
+# Capture-time proximity is what tells the two apart: a reframing sequence spans
+# seconds, so colour acts only as a hint *within a shooting burst* rather than a
+# global linker. (If either photo lacks a capture time we fall back to colour
+# only.) Tuned on the real Rickshaw sets: the "Duplicates" scenes stay one group
+# each while the Bulk album no longer collapses into a 150-photo blob.
 SCENE_LAYOUT_MIN = 0.60   # coarse RGB layout correlation (COLOR_LAYOUT_GRID²·3)
 SCENE_HIST_MIN = 0.50     # HSV histogram correlation
+SCENE_MAX_GAP = 30.0      # max capture-time gap (s) for the colour scene rule
 COLOR_LAYOUT_GRID = 12    # downscale edge for the coarse colour-layout vector
 
 HASH_THUMB_SIZE = 256   # downscale target before hashing
@@ -185,12 +192,19 @@ def _same_orientation(a: Fingerprint, b: Fingerprint) -> bool:
 
 def scene_similar(a: Fingerprint, b: Fingerprint) -> bool:
     """Wider "same scene, subject moved" rule: both colour signals correlate
-    above their cutoffs AND the orientation matches. Returns False whenever
-    either fingerprint lacks colour data (so the burst rule alone decides)."""
+    above their cutoffs, the orientation matches, AND the two frames were shot
+    within SCENE_MAX_GAP of each other. The time guard keeps colour acting as a
+    hint within a shooting burst instead of chaining a whole concert's shared
+    palette into one blob; when either capture time is unknown it is skipped, so
+    colour decides on its own. Returns False whenever either fingerprint lacks
+    colour data (so the burst rule alone decides)."""
     if (a.color_layout is None or b.color_layout is None
             or a.color_hist is None or b.color_hist is None):
         return False
     if not _same_orientation(a, b):
+        return False
+    if (a.taken is not None and b.taken is not None
+            and abs((a.taken - b.taken).total_seconds()) > SCENE_MAX_GAP):
         return False
     return (_layout_corr(a.color_layout, b.color_layout) >= SCENE_LAYOUT_MIN
             and _hist_corr(a.color_hist, b.color_hist) >= SCENE_HIST_MIN)
