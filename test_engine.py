@@ -4,6 +4,7 @@ Run:  source .venv/bin/activate && python -m pytest test_engine.py -v
 """
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -144,6 +145,47 @@ def test_all_to_backup_moves_every_member(tmp_path):
     best = tmp_path / ds.BEST_DIR_NAME
     assert not best.exists() or list(best.iterdir()) == []  # nothing promoted
     assert mover.failures == []
+
+
+def test_undo_moves_reverses_one_decision_and_trims_log(tmp_path):
+    """Step-back undo: undo_moves puts a single decision's files back and
+    rewrites the log, leaving earlier decisions intact."""
+    for name in ("a.jpg", "b.jpg", "c.jpg", "d.jpg"):
+        (tmp_path / name).write_text(name)
+    mover = ds.FileMover(tmp_path)
+    best = tmp_path / ds.BEST_DIR_NAME
+    backup = tmp_path / ds.BACKUP_DIR_NAME
+
+    # Decision 1: keep a over b.
+    g1 = [ds.Fingerprint(tmp_path / n, 0, 0, None) for n in ("a.jpg", "b.jpg")]
+    before1 = len(mover._records)
+    mover.apply_group_decision(g1, g1[0], new_name="first")
+    moves1 = list(mover._records[before1:])
+
+    # Decision 2: keep c over d.
+    g2 = [ds.Fingerprint(tmp_path / n, 0, 0, None) for n in ("c.jpg", "d.jpg")]
+    before2 = len(mover._records)
+    mover.apply_group_decision(g2, g2[0], new_name="second")
+    moves2 = list(mover._records[before2:])
+
+    assert (best / "first.jpg").exists() and (best / "second.jpg").exists()
+
+    # Undo only the second decision.
+    errs = mover.undo_moves(moves2)
+    assert errs == []
+    assert (tmp_path / "c.jpg").exists() and (tmp_path / "d.jpg").exists()
+    assert not (best / "second.jpg").exists()
+    # First decision untouched.
+    assert (best / "first.jpg").exists()
+    assert sorted(p.name for p in backup.iterdir()) == ["b.jpg"]
+    # Log now reflects only the first decision's moves.
+    logged = json.loads((tmp_path / ds.MOVE_LOG_NAME).read_text())
+    assert len(logged) == len(moves1)
+
+    # The surviving run is still undoable in full.
+    restored, errs = ds.undo_last_run(tmp_path)
+    assert errs == []
+    assert restored == len(moves1)
 
 
 def test_move_failure_is_recorded_not_raised(tmp_path):

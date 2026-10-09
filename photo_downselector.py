@@ -418,6 +418,52 @@ class FileMover:
         except (OSError, ValueError):
             return []
 
+    def _rewrite_log(self) -> None:
+        """Rewrite the on-disk log to match self._records (used after an undo
+        so the later 'Undo this run' stays consistent)."""
+        data = [{"src": r.src, "dst": r.dst} for r in self._records]
+        try:
+            if data:
+                self.log_path.write_text(json.dumps(data, indent=2))
+            elif self.log_path.exists():
+                self.log_path.unlink()
+        except OSError:
+            pass
+
+    def undo_moves(self, records: list[MoveRecord]) -> list[str]:
+        """Reverse a specific set of moves (dst -> src, in reverse order),
+        forget them, and rewrite the log. Returns human-readable errors.
+
+        Used for step-back undo of a single prior decision. Files already
+        gone (e.g. moved again by hand) are reported, not fatal.
+        """
+        import shutil
+        errors: list[str] = []
+        for rec in reversed(records):
+            src, dst = Path(rec.src), Path(rec.dst)
+            if not dst.exists():
+                errors.append(f"Missing (already moved?): {dst.name}")
+            else:
+                try:
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst), str(src))
+                except OSError as exc:
+                    errors.append(f"{dst.name}: {exc}")
+                    continue
+            try:
+                self._records.remove(rec)
+            except ValueError:
+                pass
+        self._rewrite_log()
+        # Drop now-empty output dirs so the folder looks untouched again.
+        for d in (self.best_dir, self.backup_dir):
+            try:
+                if d.exists() and not any(d.iterdir()):
+                    d.rmdir()
+            except OSError:
+                pass
+        return errors
+
 
 def undo_last_run(source_folder: Path) -> tuple[int, list[str]]:
     """Reverse every logged move for a folder, moving files back to their origin.
@@ -517,8 +563,8 @@ def analyze_folder(folder: Path, threshold: int,
 def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
     import subprocess
 
-    from PySide6.QtCore import Qt, QThread, Signal, QRectF, QPointF
-    from PySide6.QtGui import QPixmap, QImage, QPainter, QColor, QPen
+    from PySide6.QtCore import Qt, QThread, Signal, QEvent
+    from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QStackedWidget, QWidget, QVBoxLayout,
         QHBoxLayout, QLabel, QPushButton, QFileDialog, QProgressBar, QSlider,
@@ -578,7 +624,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
     class ScalingImage(QLabel):
         """A QLabel that keeps a source pixmap and rescales it to fill its
         current size (preserving aspect) whenever it's resized — so review
-        photos stay as large as the window allows."""
+        photos stay as large as the space allows."""
 
         def __init__(self, source: QPixmap):
             super().__init__()
@@ -586,12 +632,17 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.setAlignment(Qt.AlignCenter)
             self.setMinimumSize(1, 1)
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            # transparent to the mouse so the parent tile gets every click/move
+            # transparent to the mouse so the parent gets every click/move
             self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self._rescale()
+
+        def set_source(self, source: QPixmap):
+            self._source = source
             self._rescale()
 
         def _rescale(self):
             if self._source.isNull():
+                self.clear()
                 return
             self.setPixmap(self._source.scaled(
                 self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
@@ -600,182 +651,72 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self._rescale()
             super().resizeEvent(event)
 
-        def drawn_rect(self):
-            pm = self.pixmap()
-            if pm is None or pm.isNull():
-                return None
-            w, h = pm.width(), pm.height()
-            x = (self.width() - w) // 2
-            y = (self.height() - h) // 2
-            return (x, y, w, h)
-
-        def point_to_fraction(self, pos):
-            """Map a point (in this label's coords) to (fx, fy) in [0,1] within
-            the actually-drawn image, or None if it's in the letterbox area."""
-            r = self.drawn_rect()
-            if r is None:
-                return None
-            x, y, w, h = r
-            if w <= 0 or h <= 0:
-                return None
-            if not (x <= pos.x() <= x + w and y <= pos.y() <= y + h):
-                return None
-            return ((pos.x() - x) / w, (pos.y() - y) / h)
-
-    # ---- hover preview overlay (big preview + 100% loupe) ----------------
-    class HoverPreview(QWidget):
-        """Full-window, click-through overlay: shows the hovered photo fit to
-        the window, with a loupe panel magnifying the full-resolution pixels
-        under the cursor at ~100%."""
-
-        LOUPE = 260  # loupe panel size, px (also the source crop = 1:1 = 100%)
-
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            self._img = QImage()
-            self._frac = None            # (fx, fy) or None
-            self._cache: dict[str, QImage] = {}
-            self.hide()
-
-        def _load(self, path: Path) -> QImage:
-            key = str(path)
-            img = self._cache.get(key)
-            if img is None:
-                img = QImage(str(path))
-                self._cache[key] = img
-                # keep only the most recent handful in memory
-                if len(self._cache) > 6:
-                    for old in list(self._cache)[:-6]:
-                        del self._cache[old]
-            return img
-
-        def show_for(self, fp: Fingerprint):
-            self._img = self._load(fp.path)
-            self._frac = None
-            parent = self.parentWidget()
-            if parent is not None:
-                self.setGeometry(parent.centralWidget().geometry())
-            self.show()
-            self.raise_()
-            self.update()
-
-        def move_loupe(self, frac):
-            self._frac = frac
-            self.update()
-
-        def clear_loupe(self):
-            self._frac = None
-            self.update()
-
-        def hide_preview(self):
-            self.hide()
-
-        def paintEvent(self, event):
-            if self._img.isNull():
-                return
-            p = QPainter(self)
-            p.fillRect(self.rect(), QColor(10, 11, 14, 236))
-            iw, ih = self._img.width(), self._img.height()
-            margin = 28
-            aw = max(1, self.width() - 2 * margin)
-            ah = max(1, self.height() - 2 * margin)
-            scale = min(aw / iw, ah / ih)
-            dw, dh = iw * scale, ih * scale
-            dx = margin + (aw - dw) / 2
-            dy = margin + (ah - dh) / 2
-            p.drawImage(QRectF(dx, dy, dw, dh), self._img)
-
-            if self._frac is not None:
-                fx, fy = self._frac
-                L = self.LOUPE
-                # 1:1 source crop centred on the cursor point, clamped in-bounds
-                half = L / 2
-                sx = min(max(half, fx * iw), max(half, iw - half))
-                sy = min(max(half, fy * ih), max(half, ih - half))
-                src = QRectF(sx - half, sy - half, min(L, iw), min(L, ih))
-                # where the point sits on the big preview
-                px = dx + fx * dw
-                py = dy + fy * dh
-                lx = min(max(10, px + 24), self.width() - L - 10)
-                ly = min(max(10, py - L - 24), self.height() - L - 10)
-                dest = QRectF(lx, ly, L, L)
-                p.fillRect(dest, QColor(0, 0, 0))
-                p.drawImage(dest, self._img, src)
-                pen = QPen(QColor(76, 139, 245))
-                pen.setWidth(3)
-                p.setPen(pen)
-                p.setBrush(Qt.NoBrush)
-                p.drawRect(dest)
-                p.drawEllipse(QPointF(px, py), 5, 5)
-            p.end()
-
     # ---- clickable thumbnail --------------------------------------------
     class ThumbTile(QFrame):
-        def __init__(self, fp: Fingerprint, on_select, on_commit, hover):
+        """A numbered thumbnail. Hovering (or clicking) activates it — the big
+        preview pane switches to this photo and the tile glows. Double-click
+        commits it as the keeper."""
+
+        def __init__(self, fp: Fingerprint, number: int, pixmap: QPixmap,
+                     on_activate, on_commit):
             super().__init__()
             self.fp = fp
-            self.on_select = on_select
+            self.number = number
+            self.pixmap = pixmap          # cached thumbnail, shared with preview
+            self.on_activate = on_activate
             self.on_commit = on_commit
-            self.hover = hover
-            self.selected = False
+            self.active = False
             self.setObjectName("tile")
             self.setFocusPolicy(Qt.NoFocus)       # don't steal name-box focus
             self.setMouseTracking(True)
-            self.setMinimumSize(300, 230)
+            self.setMinimumSize(150, 130)
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             self._update_style()
 
             lay = QVBoxLayout(self)
-            lay.setContentsMargins(6, 6, 6, 6)
-            pm = QPixmap(str(fp.thumb_path) if fp.thumb_path else str(fp.path))
-            if pm.isNull():
+            lay.setContentsMargins(6, 4, 6, 4)
+            lay.setSpacing(2)
+
+            badge_row = QHBoxLayout()
+            self.badge = QLabel(str(number))
+            self.badge.setObjectName("badge")
+            self.badge.setAlignment(Qt.AlignCenter)
+            self.badge.setFixedSize(26, 26)
+            self.badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            badge_row.addWidget(self.badge)
+            badge_row.addStretch()
+            lay.addLayout(badge_row)
+
+            if pixmap.isNull():
                 self.img = None
                 broken = QLabel("⚠ " + fp.path.name)
                 broken.setAlignment(Qt.AlignCenter)
                 broken.setAttribute(Qt.WA_TransparentForMouseEvents, True)
                 lay.addWidget(broken, 1)
             else:
-                self.img = ScalingImage(pm)
+                self.img = ScalingImage(pixmap)
                 lay.addWidget(self.img, 1)
-            cap = QLabel(fp.path.name)
-            cap.setAlignment(Qt.AlignCenter)
-            cap.setStyleSheet("color:#9a9aa2; font-size:11px;")
-            cap.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            lay.addWidget(cap)
 
         def _update_style(self):
-            border = "#4c8bf5" if self.selected else "transparent"
-            bg = "#26324a" if self.selected else "#2a2b33"
+            border = "#4c8bf5" if self.active else "transparent"
+            bg = "#26324a" if self.active else "#2a2b33"
             self.setStyleSheet(
                 f"#tile {{ background:{bg}; border:3px solid {border};"
-                f" border-radius:10px; }}")
+                f" border-radius:10px; }}"
+                " QLabel#badge { background:#4c8bf5; color:white;"
+                " font-size:13px; font-weight:600; border-radius:13px; }")
 
-        def set_selected(self, val: bool):
-            self.selected = val
+        def set_active(self, val: bool):
+            self.active = val
             self._update_style()
 
-        def _fraction_at(self, event):
-            if self.img is None:
-                return None
-            pos = event.position().toPoint() - self.img.pos()
-            return self.img.point_to_fraction(pos)
-
         def enterEvent(self, event):
-            self.hover.show_for(self.fp)
-
-        def leaveEvent(self, event):
-            self.hover.hide_preview()
-
-        def mouseMoveEvent(self, event):
-            frac = self._fraction_at(event)
-            if frac is not None:
-                self.hover.move_loupe(frac)
-            else:
-                self.hover.clear_loupe()
+            # Mouse-switch: hovering activates this tile. The tile glows so the
+            # source of the preview is always visible (no hidden switch).
+            self.on_activate(self.fp)
 
         def mousePressEvent(self, event):
-            self.on_select(self.fp)
+            self.on_activate(self.fp)
 
         def mouseDoubleClickEvent(self, event):
             self.on_commit(self.fp)
@@ -802,8 +743,10 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.best_count = 0
             self.backup_count = 0
             self.undecided_count = 0
-            self.selected_fp: Optional[Fingerprint] = None
+            self.active_index = 0
             self.tiles: list[ThumbTile] = []
+            self.history: list[dict] = []   # step-back undo stack
+            self.name_edit: Optional[QLineEdit] = None
 
             self.start_page = self._build_start_page()
             self.proc_page = self._build_processing_page()
@@ -813,14 +756,6 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                       self.review_page, self.done_page):
                 self.stack.addWidget(p)
             self.stack.setCurrentWidget(self.start_page)
-
-            # Click-through hover overlay, above everything.
-            self.hover = HoverPreview(self)
-
-        def resizeEvent(self, event):
-            super().resizeEvent(event)
-            if getattr(self, "hover", None) is not None:
-                self.hover.setGeometry(self.centralWidget().geometry())
 
         def closeEvent(self, event):
             # Don't let a running analysis thread outlive the window.
@@ -994,6 +929,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.final_pass = False
             self.undecided_count = 0
             self.index = 0
+            self.history = []
             if not self.queue:
                 self._show_done()
             else:
@@ -1001,15 +937,14 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
 
         # -- review page --
         def _show_group(self):
-            self.hover.hide_preview()
             group = self.queue[self.index]
-            self.selected_fp = None
             self.tiles = []
+            self.active_index = 0
 
             page = QWidget()
             lay = QVBoxLayout(page)
-            lay.setContentsMargins(24, 18, 24, 18)
-            lay.setSpacing(10)
+            lay.setContentsMargins(24, 14, 24, 14)
+            lay.setSpacing(8)
 
             pass_note = " · last chance" if self.final_pass else ""
             header = QLabel(
@@ -1017,24 +952,44 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 f"{len(group.members)} photos{pass_note}")
             header.setObjectName("header")
             hint = QLabel(
-                "Hover to zoom in · double-click the keeper to save it · "
-                f"single-click just highlights.  Auto-sorted so far: "
-                f"{self.auto_count}.")
+                "Hover or use ← → to preview · Enter or double-click keeps the "
+                "shown photo · type a name first if you like.  "
+                f"Auto-sorted so far: {self.auto_count}.")
             hint.setObjectName("subtitle")
             hint.setWordWrap(True)
             lay.addWidget(header)
             lay.addWidget(hint)
 
-            # thumbnail grid in a scroll area; tiles expand to fill the window
+            # big preview pane on top (reuses cached thumbnails — instant switch)
+            preview_host = QWidget()
+            preview_host.setObjectName("preview")
+            preview_host.setStyleSheet(
+                "#preview { background:#15161a; border-radius:12px; }")
+            pv = QVBoxLayout(preview_host)
+            pv.setContentsMargins(10, 10, 10, 6)
+            pv.setSpacing(4)
+            self.preview_img = ScalingImage(QPixmap())
+            pv.addWidget(self.preview_img, 1)
+            self.preview_caption = QLabel("")
+            self.preview_caption.setAlignment(Qt.AlignCenter)
+            self.preview_caption.setStyleSheet(
+                "color:#c7c7cf; font-size:13px; font-weight:600;")
+            pv.addWidget(self.preview_caption)
+            lay.addWidget(preview_host, 3)
+
+            # numbered thumbnail grid below, always visible
             grid_host = QWidget()
             grid = QGridLayout(grid_host)
-            grid.setSpacing(12)
+            grid.setSpacing(10)
             grid.setContentsMargins(0, 0, 0, 0)
-            cols = 1 if len(group.members) == 1 else 2
+            cols = min(len(group.members), 4)
+            cols = max(cols, 1)
             rows = (len(group.members) + cols - 1) // cols
             for i, fp in enumerate(group.members):
-                tile = ThumbTile(fp, self._select_tile, self._commit_tile,
-                                 self.hover)
+                pm = QPixmap(str(fp.thumb_path) if fp.thumb_path
+                             else str(fp.path))
+                tile = ThumbTile(fp, i + 1, pm,
+                                 self._activate_fp, self._commit_tile)
                 self.tiles.append(tile)
                 grid.addWidget(tile, i // cols, i % cols)
             for c in range(cols):
@@ -1052,6 +1007,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.name_edit.setPlaceholderText(
                 "Optional name, e.g. 'stefan guitar' (blank = keep original)")
             self.name_edit.textChanged.connect(self._update_name_preview)
+            self.name_edit.returnPressed.connect(self._commit_active)
             self.name_preview = QLabel("")
             self.name_preview.setObjectName("subtitle")
             controls.addWidget(self.name_edit, 1)
@@ -1059,17 +1015,29 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             lay.addLayout(controls)
 
             btn_row = QHBoxLayout()
+            keep = QPushButton("Keep this one")
+            keep.setObjectName("primary")
+            keep.clicked.connect(self._commit_active)
             backups = QPushButton("None — send all to backups")
             backups.clicked.connect(self._all_to_backup)
             later = QPushButton("Can't decide yet")
             later.clicked.connect(self._defer_group)
+            self.undo_btn = QPushButton("Undo last pick")
+            self.undo_btn.clicked.connect(self._undo_last)
+            self.undo_btn.setEnabled(bool(self.history))
+            btn_row.addWidget(keep)
             btn_row.addWidget(backups)
             btn_row.addWidget(later)
             btn_row.addStretch()
+            btn_row.addWidget(self.undo_btn)
             lay.addLayout(btn_row)
 
             self._swap_review_page(page)
-            self.name_edit.setFocus()   # always ready to type a name
+            self._set_active(0)
+            # Focus the page (not the name box) so arrows/Enter work at once;
+            # typing still routes to the name box via the event filter.
+            page.setFocusPolicy(Qt.StrongFocus)
+            page.setFocus()
 
         def _swap_review_page(self, page: QWidget):
             idx = self.stack.indexOf(self.review_page)
@@ -1079,45 +1047,106 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.stack.insertWidget(idx, page)
             self.stack.setCurrentWidget(page)
 
-        def _select_tile(self, fp: Fingerprint):
-            self.selected_fp = fp
-            for tile in self.tiles:
-                tile.set_selected(tile.fp.path == fp.path)
+        def _set_active(self, i: int):
+            if not self.tiles:
+                return
+            self.active_index = i % len(self.tiles)
+            active = self.tiles[self.active_index]
+            for t in self.tiles:
+                t.set_active(t is active)
+            self.preview_img.set_source(active.pixmap)
+            n = len(self.tiles)
+            self.preview_caption.setText(
+                f"#{self.active_index + 1} of {n}  ·  {active.fp.path.name}")
             self._update_name_preview(self.name_edit.text())
 
+        def _activate_fp(self, fp: Fingerprint):
+            for i, t in enumerate(self.tiles):
+                if t.fp.path == fp.path:
+                    self._set_active(i)
+                    return
+
+        def _nav(self, step: int):
+            if self.tiles:
+                self._set_active(self.active_index + step)
+
+        def _active_fp(self) -> Optional[Fingerprint]:
+            if self.tiles:
+                return self.tiles[self.active_index].fp
+            return None
+
         def _update_name_preview(self, text: str):
-            if not self.selected_fp:
+            fp = self._active_fp()
+            if not fp:
                 self.name_preview.setText("")
                 return
-            stem = sanitize_name(text) or self.selected_fp.path.stem
-            self.name_preview.setText(f"→ {stem}{self.selected_fp.path.suffix}")
+            stem = sanitize_name(text) or fp.path.stem
+            self.name_preview.setText(f"→ {stem}{fp.path.suffix}")
+
+        def _record_decision(self, kind: str, group: Group, do_moves):
+            """Snapshot state, run the move(s), and push an undo entry."""
+            state = (self.index, self.final_pass, list(self.queue),
+                     list(self.deferred), self.best_count, self.backup_count,
+                     self.undecided_count)
+            before = len(self.mover._records)
+            do_moves()
+            moves = list(self.mover._records[before:])
+            self.history.append({"kind": kind, "group": group,
+                                  "moves": moves, "state": state})
+
+        def _commit_active(self):
+            fp = self._active_fp()
+            if fp is not None:
+                self._commit_tile(fp)
 
         def _commit_tile(self, fp: Fingerprint):
-            # Double-click: pick this as the keeper and save immediately.
+            # Pick this as the keeper and save immediately.
             group = self.queue[self.index]
-            self.mover.apply_group_decision(group.members, fp,
-                                            self.name_edit.text())
-            self.best_count += 1
-            self.backup_count += len(group.members) - 1
+            name = self.name_edit.text()
+
+            def do():
+                self.mover.apply_group_decision(group.members, fp, name)
+                self.best_count += 1
+                self.backup_count += len(group.members) - 1
+            self._record_decision("keep", group, do)
             self._advance()
 
         def _all_to_backup(self):
             group = self.queue[self.index]
-            self.mover.apply_all_to_backup(group.members)
-            self.backup_count += len(group.members)
+
+            def do():
+                self.mover.apply_all_to_backup(group.members)
+                self.backup_count += len(group.members)
+            self._record_decision("backup", group, do)
             self._advance()
 
         def _defer_group(self):
             group = self.queue[self.index]
-            if self.final_pass:
-                # Already the second look — leave it in place for good.
-                self.undecided_count += len(group.members)
-            else:
-                self.deferred.append(group)  # files stay put; revisit at end
+
+            def do():
+                if self.final_pass:
+                    # Already the second look — leave it in place for good.
+                    self.undecided_count += len(group.members)
+                else:
+                    self.deferred.append(group)  # files stay; revisit at end
+            self._record_decision("defer", group, do)
             self._advance()
 
+        def _undo_last(self):
+            if not self.history:
+                return
+            entry = self.history.pop()
+            errs = self.mover.undo_moves(entry["moves"])
+            (self.index, self.final_pass, self.queue, self.deferred,
+             self.best_count, self.backup_count,
+             self.undecided_count) = entry["state"]
+            if errs:
+                QMessageBox.warning(
+                    self, "Undo", "Some files couldn't be put back:\n"
+                    + "\n".join(errs[:10]))
+            self._show_group()
+
         def _advance(self):
-            self.hover.hide_preview()
             self.index += 1
             if self.index < len(self.queue):
                 self._show_group()
@@ -1131,6 +1160,32 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 self._show_group()
                 return
             self._show_done()
+
+        # -- keyboard: arrows navigate, Enter keeps, type-to-name --
+        def eventFilter(self, obj, event):
+            if (event.type() == QEvent.KeyPress
+                    and self.stack.currentWidget() is self.review_page
+                    and self.tiles):
+                key = event.key()
+                name_focused = (self.name_edit is not None
+                                and self.name_edit.hasFocus())
+                if key in (Qt.Key_Left, Qt.Key_Right) and not name_focused:
+                    self._nav(-1 if key == Qt.Key_Left else 1)
+                    return True
+                if key in (Qt.Key_Return, Qt.Key_Enter):
+                    self._commit_active()
+                    return True
+                if key == Qt.Key_Escape:
+                    self.review_page.setFocus()  # arrows resume; keep the text
+                    return True
+                if not name_focused:
+                    text = event.text()
+                    if text and text.isprintable() and text.strip():
+                        # "Just start typing" to name the keeper.
+                        self.name_edit.setFocus()
+                        self.name_edit.setText(self.name_edit.text() + text)
+                        return True
+            return super().eventFilter(obj, event)
 
         # -- done page --
         def _show_done(self):
@@ -1159,6 +1214,9 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
 
             open_btn = QPushButton("Open “best photos” in Finder")
             open_btn.clicked.connect(self._open_best)
+            step_back_btn = QPushButton("Undo last pick")
+            step_back_btn.clicked.connect(self._undo_last)
+            step_back_btn.setEnabled(bool(self.history))
             undo_btn = QPushButton("Undo this run")
             undo_btn.clicked.connect(self._undo)
             again_btn = QPushButton("Do another folder")
@@ -1169,6 +1227,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 lay.addWidget(w)
             lay.addSpacing(24)
             lay.addWidget(open_btn)
+            lay.addWidget(step_back_btn)
             lay.addWidget(undo_btn)
             lay.addWidget(again_btn)
             lay.addStretch()
@@ -1196,7 +1255,6 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self._restart()
 
         def _restart(self):
-            self.hover.hide_preview()
             self.result = None
             self.queue = []
             self.deferred = []
@@ -1204,12 +1262,14 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.index = 0
             self.auto_count = self.best_count = self.backup_count = 0
             self.undecided_count = 0
+            self.history = []
             self.mover = None
             self.stack.setCurrentWidget(self.start_page)
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyleSheet(STYLE)
     win = MainWindow()
+    app.installEventFilter(win)   # arrows/Enter/type-to-name on the review page
     win.show()
     return app.exec()
 
