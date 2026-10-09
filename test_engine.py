@@ -129,3 +129,62 @@ def test_mover_and_undo_roundtrip(tmp_path):
     now = {p.name for p in tmp_path.iterdir() if p.is_file()}
     assert now == originals
     assert not best.exists() and not backup.exists()
+
+
+def test_all_to_backup_moves_every_member(tmp_path):
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        (tmp_path / name).write_text(name)
+    mover = ds.FileMover(tmp_path)
+    members = [ds.Fingerprint(tmp_path / n, 0, 0, None)
+               for n in ("a.jpg", "b.jpg", "c.jpg")]
+    mover.apply_all_to_backup(members)
+
+    backup = tmp_path / ds.BACKUP_DIR_NAME
+    assert sorted(p.name for p in backup.iterdir()) == ["a.jpg", "b.jpg", "c.jpg"]
+    best = tmp_path / ds.BEST_DIR_NAME
+    assert not best.exists() or list(best.iterdir()) == []  # nothing promoted
+    assert mover.failures == []
+
+
+def test_move_failure_is_recorded_not_raised(tmp_path):
+    mover = ds.FileMover(tmp_path)
+    # A source that doesn't exist must not crash the run.
+    result = mover.send_to_backup(tmp_path / "ghost.jpg")
+    assert result is None
+    assert len(mover.failures) == 1
+    assert "ghost.jpg" in mover.failures[0]
+
+    # A group with one missing member still moves the keeper.
+    (tmp_path / "keep.jpg").write_text("k")
+    members = [ds.Fingerprint(tmp_path / "keep.jpg", 0, 0, None),
+               ds.Fingerprint(tmp_path / "gone.jpg", 0, 0, None)]
+    mover.apply_group_decision(members, members[0])
+    assert (tmp_path / ds.BEST_DIR_NAME / "keep.jpg").exists()
+    assert any("gone.jpg" in f for f in mover.failures)
+
+
+def test_thumb_regenerates_when_cached_size_too_small(tmp_path):
+    """A stale/too-small cached thumbnail is regenerated while the (identical)
+    hashes are reused — so a DISPLAY_THUMB_SIZE bump is a one-time refresh."""
+    from PIL import Image
+
+    img_path = tmp_path / "pic.jpg"
+    Image.new("RGB", (120, 90), (90, 140, 200)).save(img_path, "JPEG")
+
+    cache = tmp_path / "cache"
+    fper = ds.Fingerprinter(cache)
+    fp1 = fper.fingerprint(img_path)
+    assert fp1.error is None
+    assert fp1.thumb_path and fp1.thumb_path.exists()
+
+    # Simulate an older cache written with a smaller thumbnail target.
+    key = str(img_path.resolve())
+    fper._index[key]["thumb_size"] = 10
+    fper._save_index()
+
+    fp2 = fper.fingerprint(img_path)
+    # Hashes are stable across the regeneration...
+    assert fp2.phash == fp1.phash and fp2.dhash == fp1.dhash
+    # ...and the thumbnail target was refreshed to the current size.
+    assert fper._index[key]["thumb_size"] == ds.DISPLAY_THUMB_SIZE
+    assert fp2.thumb_path and fp2.thumb_path.exists()
