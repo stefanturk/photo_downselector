@@ -42,8 +42,16 @@ ALL_IMAGE_EXTS = HASHABLE_EXTS | PASSTHROUGH_EXTS
 
 # Grouping, rule 1 — near-identical "burst" frames: combined pHash + dHash
 # Hamming distance at or below this joins a group.
-BURST_DISTANCE = 18
+BURST_DISTANCE = 22
 THRESHOLD_DEFAULT = BURST_DISTANCE  # kept as the name engine callers/tests use
+
+# Grouping is complete-linkage (see group_fingerprints), so a group is already a
+# tight clump of mutually-similar frames. A clump larger than this is then split
+# "down the middle" by capture time, recursively, into balanced sub-clumps until
+# every piece is this size or smaller — so a long burst of near-identical frames
+# becomes several reasonably-numbered groups (mostly <= 4) instead of one wall of
+# thumbnails. It's fine that two such sub-clumps look alike; they stay a sane size.
+GROUP_SPLIT_MAX = 5
 
 # Grouping, rule 2 — "same scene, subject moved/re-framed": perceptual hashes
 # miss these (the luminance layout shifts when the subject moves), so we add a
@@ -58,14 +66,15 @@ THRESHOLD_DEFAULT = BURST_DISTANCE  # kept as the name engine callers/tests use
 #     shared palette chaining the whole set.
 #   • beyond SCENE_FAR_GAP: never linked by colour.
 # (If either photo lacks a capture time we fall back to the near-tier cutoffs on
-# colour alone.) Tuned on the real Rickshaw sets: the "Duplicates" scenes stay
-# one group each and Bulk's widest group is a true ~30s burst, not a blob.
-SCENE_NEAR_GAP = 30.0       # s: same-burst tier, looser colour cutoffs
-SCENE_LAYOUT_MIN = 0.55     # near-tier coarse RGB layout corr (COLOR_LAYOUT_GRID²·3)
-SCENE_HIST_MIN = 0.45       # near-tier HSV histogram correlation
-SCENE_FAR_GAP = 180.0       # s: outer tier, strong colour only
-SCENE_FAR_LAYOUT_MIN = 0.82 # far-tier coarse RGB layout correlation
-SCENE_FAR_HIST_MIN = 0.82   # far-tier HSV histogram correlation
+# colour alone.) These cutoffs are deliberately loose because complete-linkage
+# bounds a group's spread; tuned on the real Rickshaw sets so Bulk's blob breaks
+# into mostly groups of <= 4 while genuinely-alike scenes stay together.
+SCENE_NEAR_GAP = 40.0       # s: same-burst tier, looser colour cutoffs
+SCENE_LAYOUT_MIN = 0.52     # near-tier coarse RGB layout corr (COLOR_LAYOUT_GRID²·3)
+SCENE_HIST_MIN = 0.42       # near-tier HSV histogram correlation
+SCENE_FAR_GAP = 150.0       # s: outer tier, strong colour only
+SCENE_FAR_LAYOUT_MIN = 0.78 # far-tier coarse RGB layout correlation
+SCENE_FAR_HIST_MIN = 0.78   # far-tier HSV histogram correlation
 COLOR_LAYOUT_GRID = 12    # downscale edge for the coarse colour-layout vector
 
 HASH_THUMB_SIZE = 256   # downscale target before hashing
@@ -416,48 +425,61 @@ class Group:
         return min(times) if times else datetime.max
 
 
-class _UnionFind:
-    def __init__(self, n: int):
-        self.parent = list(range(n))
+def _grouping_linked(a: Fingerprint, b: Fingerprint, threshold: int) -> bool:
+    """Two frames belong to the same shot when they are either near-identical
+    burst frames (combined pHash+dHash distance <= threshold) or the wider
+    colour-based scene_similar() rule links them (same scene, subject moved)."""
+    return fingerprint_distance(a, b) <= threshold or scene_similar(a, b)
 
-    def find(self, x: int) -> int:
-        while self.parent[x] != x:
-            self.parent[x] = self.parent[self.parent[x]]
-            x = self.parent[x]
-        return x
 
-    def union(self, a: int, b: int) -> None:
-        ra, rb = self.find(a), self.find(b)
-        if ra != rb:
-            self.parent[ra] = rb
+def _bisect_oversized(members: list[Fingerprint]) -> list[list[Fingerprint]]:
+    """Recursively split a time-ordered clump down the middle until every piece
+    is <= GROUP_SPLIT_MAX. The members are already sorted by capture time, so
+    each half is a contiguous, temporally-tight sub-clump — the most-alike frames
+    stay together. A clump of 12 becomes 6+6; a 29 becomes seven groups of 3-4."""
+    if len(members) <= GROUP_SPLIT_MAX:
+        return [members]
+    mid = len(members) // 2
+    return _bisect_oversized(members[:mid]) + _bisect_oversized(members[mid:])
 
 
 def group_fingerprints(fps: list[Fingerprint], threshold: int) -> list[Group]:
-    """Cluster fingerprints into groups of the same shot via union-find.
+    """Cluster fingerprints into groups of the same shot via greedy
+    COMPLETE-LINKAGE, then split any oversized clump down the middle.
 
-    Two images join the same group when they are either near-identical burst
-    frames (combined pHash+dHash distance <= threshold) or the wider colour-based
-    scene_similar() rule links them (same scene, subject moved/re-framed). Groups
-    are returned sorted by capture time; members within a group are likewise
-    sorted (missing times sort last).
+    A frame joins an existing group only when it is similar (_grouping_linked)
+    to *every* frame already in that group, otherwise it starts its own group.
+    This keeps a group a tight clump of mutually-alike frames, unlike single-
+    linkage union-find where A→B→C…→Z chains the two ends into one group even
+    when they look nothing alike (a whole 33-second concert burst collapsing into
+    one blob of 29). The trade-off: a scene whose frames are not all mutually
+    similar splits into the sub-clumps that are (e.g. a performer's left-facing
+    shots vs their forward shots) — which is what "group only things that are
+    actually alike" means. A clump that is still large (many near-identical
+    frames) is then bisected by capture time into balanced, reasonably-numbered
+    groups (see _bisect_oversized), so review never shows one huge group.
+
+    Frames are processed in capture-time order (missing times last), so members
+    accumulate already time-sorted; groups are returned sorted by capture time.
+    Greedy and order-dependent, which is fine for time-ordered bursts and keeps
+    the result deterministic.
     """
-    valid = [fp for fp in fps if fp.error is None]
-    uf = _UnionFind(len(valid))
-    for i in range(len(valid)):
-        for j in range(i + 1, len(valid)):
-            if (fingerprint_distance(valid[i], valid[j]) <= threshold
-                    or scene_similar(valid[i], valid[j])):
-                uf.union(i, j)
-
-    buckets: dict[int, list[Fingerprint]] = {}
-    for idx, fp in enumerate(valid):
-        buckets.setdefault(uf.find(idx), []).append(fp)
-
     def member_key(fp: Fingerprint):
         return (fp.taken or datetime.max, fp.path.name)
 
-    groups = [Group(sorted(members, key=member_key))
-              for members in buckets.values()]
+    ordered = sorted((fp for fp in fps if fp.error is None), key=member_key)
+    group_members: list[list[Fingerprint]] = []
+    for fp in ordered:
+        for members in group_members:
+            if all(_grouping_linked(fp, m, threshold) for m in members):
+                members.append(fp)
+                break
+        else:
+            group_members.append([fp])
+
+    groups = [Group(piece)
+              for members in group_members
+              for piece in _bisect_oversized(members)]
     groups.sort(key=lambda g: (g.earliest, g.members[0].path.name))
     return groups
 

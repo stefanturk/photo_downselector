@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -72,6 +72,38 @@ def test_group_sorted_by_time():
     late = _fp("l.jpg", (1 << 50), (1 << 50), datetime(2020, 1, 1, 9, 0, 0))
     groups = ds.group_fingerprints([late, early], threshold=4)
     assert groups[0].members[0].path.name == "e.jpg"
+
+
+def test_complete_linkage_splits_a_chain():
+    """Complete-linkage, not single-linkage: a~b and b~c but a NOT~c must NOT
+    collapse into one group (single-linkage would chain them). b lands with the
+    first group it fully matches; c, unlike a, starts its own."""
+    t = datetime(2020, 1, 1, 8, 0, 0)
+    a = _fp("a.jpg", 0, 0, t)                 # anchor (0 bits)
+    b = _fp("b.jpg", 0xFFFFF, 0, t)           # 20 bits -> dist 20 from a
+    c = _fp("c.jpg", 0x3FFFFFFF, 0, t)        # 30 bits (superset of b)
+    assert ds.fingerprint_distance(a, b) <= ds.THRESHOLD_DEFAULT   # 20
+    assert ds.fingerprint_distance(b, c) <= ds.THRESHOLD_DEFAULT   # 10
+    assert ds.fingerprint_distance(a, c) > ds.THRESHOLD_DEFAULT    # 30
+    groups = ds.group_fingerprints([a, b, c], threshold=ds.THRESHOLD_DEFAULT)
+    # a and b clump; c can't join (not similar to a), so it's on its own.
+    assert sorted(len(g.members) for g in groups) == [1, 2]
+
+
+def test_oversized_clump_is_bisected_down_the_middle():
+    """A clump of many mutually-identical frames is split into balanced,
+    reasonably-numbered sub-groups rather than shown as one wall of thumbnails."""
+    n = 12
+    base = datetime(2020, 1, 1, 8, 0, 0)
+    frames = [_fp(f"{i:02d}.jpg", 0, 0, base + timedelta(seconds=i))
+              for i in range(n)]
+    groups = ds.group_fingerprints(frames, threshold=ds.THRESHOLD_DEFAULT)
+    assert sum(len(g.members) for g in groups) == n          # nothing lost
+    assert all(len(g.members) <= ds.GROUP_SPLIT_MAX for g in groups)
+    assert len(groups) > 1                                   # actually split
+    # balanced halving of 12 (-> 6,6 -> 3,3,3,3), kept in capture order
+    assert [len(g.members) for g in groups] == [3, 3, 3, 3]
+    assert [m.path.name for m in groups[0].members] == ["00.jpg", "01.jpg", "02.jpg"]
 
 
 def _color_fp(name, aspect, seed=0):
