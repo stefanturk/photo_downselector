@@ -74,11 +74,12 @@ def test_group_sorted_by_time():
     assert groups[0].members[0].path.name == "e.jpg"
 
 
-def _color_fp(name, aspect):
+def _color_fp(name, aspect, seed=0):
     """A fingerprint whose pHash/dHash are deliberately far apart but whose
-    colour signals are identical — i.e. only the wider scene rule can group it."""
+    colour signals are set by `seed` — two fps with the same seed correlate
+    ~1.0 (only the scene rule can group them); different seeds correlate ~0."""
     import numpy as np
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(seed)
     layout = rng.standard_normal(ds.COLOR_LAYOUT_GRID ** 2 * 3).astype("float32")
     hist = np.abs(rng.standard_normal(128)).astype("float32")
     hist /= hist.sum()
@@ -111,26 +112,31 @@ def test_orientation_guard_blocks_cross_orientation_merge():
 
 
 def test_scene_rule_time_gap_guard():
-    """Identical colours only group via the scene rule when shot close in time:
-    the time guard stops a shared palette from chaining far-apart shots."""
+    """The two-tier scene rule: a strong colour match groups out to the far gap
+    but not beyond it, and a weak colour match never groups even within a burst
+    — so a shared palette can't chain far-apart shots."""
     from datetime import datetime, timedelta
     base = datetime(2026, 10, 1, 21, 0, 0)
-    a = _color_fp("a.jpg", aspect=0.67)
+    a = _color_fp("a.jpg", aspect=0.67)              # seed 0 colours
     a = ds.Fingerprint(a.path, 0, 0, base,
                        color_layout=a.color_layout, color_hist=a.color_hist,
                        aspect=a.aspect)
 
-    def near_far(dt_seconds):
-        b = _color_fp("b.jpg", aspect=0.67)
+    def at(dt_seconds, seed=0):
+        b = _color_fp("b.jpg", aspect=0.67, seed=seed)
         return ds.Fingerprint(
             b.path, (1 << 60) - 1, (1 << 60) - 1,
             base + timedelta(seconds=dt_seconds),
             color_layout=b.color_layout, color_hist=b.color_hist,
             aspect=b.aspect)
 
-    assert ds.scene_similar(a, near_far(5))                  # same burst -> join
-    assert not ds.scene_similar(a, near_far(ds.SCENE_MAX_GAP + 60))  # too far
-    # Missing capture time falls back to colour only (still groups).
+    # Strong colour match (same seed, corr ~1.0):
+    assert ds.scene_similar(a, at(5))                        # near tier -> join
+    assert ds.scene_similar(a, at(ds.SCENE_NEAR_GAP + 60))   # far tier -> still joins
+    assert not ds.scene_similar(a, at(ds.SCENE_FAR_GAP + 60))  # beyond far -> no
+    # Weak colour match (different seed, corr ~0) never joins, even in a burst:
+    assert not ds.scene_similar(a, at(5, seed=1))
+    # Missing capture time falls back to the near-tier colour cutoffs (joins).
     nt = _color_fp("c.jpg", aspect=0.67)
     nt = ds.Fingerprint(nt.path, (1 << 60) - 1, (1 << 60) - 1, None,
                         color_layout=nt.color_layout, color_hist=nt.color_hist,
