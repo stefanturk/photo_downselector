@@ -121,13 +121,13 @@ def scan_folder(folder: Path) -> tuple[list[Path], list[Path]]:
     """Scan a folder (non-recursive) for images.
 
     Returns (hashable, passthrough): hashable images to fingerprint/group, and
-    passthrough images (HEIC) that bypass grouping. Output folders, the cache,
-    and dotfiles are skipped.
+    passthrough images (HEIC) that bypass grouping. Sub-folders (including the
+    app's own best/backup/cache output folders) and dotfiles are skipped — but
+    if you point *directly* at an output folder, its images are still scanned.
     """
     folder = Path(folder)
     hashable: list[Path] = []
     passthrough: list[Path] = []
-    skip_dirs = {BEST_DIR_NAME, BACKUP_DIR_NAME, CACHE_DIR_NAME}
     try:
         entries = sorted(folder.iterdir())
     except OSError as exc:
@@ -136,8 +136,6 @@ def scan_folder(folder: Path) -> tuple[list[Path], list[Path]]:
         if not entry.is_file():
             continue
         if entry.name.startswith("."):
-            continue
-        if entry.parent.name in skip_dirs:
             continue
         ext = entry.suffix.lower()
         if ext in HASHABLE_EXTS:
@@ -975,20 +973,14 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.folder_label = QLabel("No folder chosen")
             self.folder_label.setObjectName("subtitle")
             pick = QPushButton("Choose photo folder…")
+            pick.setObjectName("primary")
             pick.clicked.connect(self._choose_folder)
-
-            self.start_btn = QPushButton("Start")
-            self.start_btn.setObjectName("primary")
-            self.start_btn.setEnabled(False)
-            self.start_btn.clicked.connect(self._start)
 
             lay.addWidget(title)
             lay.addWidget(subtitle)
             lay.addSpacing(18)
             lay.addWidget(pick)
             lay.addWidget(self.folder_label)
-            lay.addSpacing(24)
-            lay.addWidget(self.start_btn)
             lay.addStretch()
             return page
 
@@ -997,7 +989,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             if path:
                 self.folder = Path(path)
                 self.folder_label.setText(str(path))
-                self.start_btn.setEnabled(True)
+                self._start()   # no Start button — pick a folder and go
 
         # -- processing page --
         def _build_processing_page(self) -> QWidget:
@@ -1120,8 +1112,8 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             header.setObjectName("header")
             hint = QLabel(
                 "Hover or ← → to preview · click (or Space) to ✓ the ones to "
-                "keep, then “Keep selected” · double-click keeps just one · "
-                "Delete sends the whole group to backup · "
+                "keep, then Enter / “Keep selected” · double-click keeps just "
+                "one · ↑ keeps all → best · ↓ (or Delete) sends all to backup · "
                 "type a name first if you like.")
             hint.setObjectName("subtitle")
             hint.setWordWrap(True)
@@ -1254,7 +1246,8 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 "These are one-off shots. They're all set to favorite (→ best) "
                 "by default. Hover or ← → to preview · Space to un-favorite the "
                 "ones you don't want · Enter (or “Save favorites”) saves — "
-                "un-favorited photos go to backup.")
+                "un-favorited photos go to backup · ↑ saves all → best · "
+                "↓ sends all to backup.")
             hint.setObjectName("subtitle")
             hint.setWordWrap(True)
             lay.addWidget(header)
@@ -1451,21 +1444,16 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.history.append({"kind": kind, "group": group,
                                   "moves": moves, "state": state})
 
-        def _commit_active(self):
-            fp = self._active_fp()
-            if fp is not None:
-                self._commit_tile(fp)
-
         def _commit_enter(self):
             # Distinct page: Enter just saves the current favorites.
             if self.phase == "distinct":
                 self._commit_distinct()
                 return
-            # Groups: Enter keeps the marked set if any, otherwise the shown photo.
+            # Groups: Enter keeps the ✓'d set. If nothing is ✓'d, Enter does
+            # nothing — hovering a photo does not make it a keeper (you must
+            # click/Space to ✓ it, or double-click to keep just that one).
             if self.selected:
                 self._commit_selected()
-            else:
-                self._commit_active()
 
         def _commit_selected(self):
             if not self.selected:
@@ -1487,6 +1475,23 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             group = self.queue[self.index]
             self.selected = {m.path for m in group.members}
             self._commit_selected()
+
+        def _save_all(self):
+            """Up key: save everything on this page to best."""
+            if self.phase == "distinct":
+                singletons = self.result.singletons if self.result else []
+                self.selected = {fp.path for fp in singletons}
+                self._commit_distinct()
+            else:
+                self._keep_all()
+
+        def _backup_all(self):
+            """Down key: send everything on this page to backup."""
+            if self.phase == "distinct":
+                self.selected = set()
+                self._commit_distinct()
+            else:
+                self._all_to_backup()
 
         def _commit_tile(self, fp: Fingerprint):
             # Pick this as the keeper and save immediately (groups only).
@@ -1562,6 +1567,12 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                                 and self.name_edit.hasFocus())
                 if key in (Qt.Key_Left, Qt.Key_Right) and not name_focused:
                     self._nav(-1 if key == Qt.Key_Left else 1)
+                    return True
+                if key == Qt.Key_Up and not name_focused:
+                    self._save_all()       # save everything here → best
+                    return True
+                if key == Qt.Key_Down and not name_focused:
+                    self._backup_all()      # send everything here → backup
                     return True
                 if key == Qt.Key_Space and not name_focused:
                     fp = self._active_fp()

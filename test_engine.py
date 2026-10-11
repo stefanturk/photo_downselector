@@ -52,6 +52,28 @@ def test_scan_splits_hashable_and_passthrough(tmp_path):
     assert {p.name for p in passthrough} == {"c.heic"}
 
 
+def test_scan_pointed_directly_at_output_folder_still_finds_images(tmp_path):
+    # Pointing straight at a "best photos" folder (e.g. to re-cull it) must
+    # scan its images — the non-recursive scan used to skip every file because
+    # the chosen folder's own name matched an output-folder name.
+    best = tmp_path / ds.BEST_DIR_NAME
+    best.mkdir()
+    (best / "a.jpg").write_text("x")
+    (best / "b.jpg").write_text("x")
+    hashable, _ = ds.scan_folder(best)
+    assert {p.name for p in hashable} == {"a.jpg", "b.jpg"}
+
+
+def test_scan_skips_output_subfolders(tmp_path):
+    # Non-recursive: images in nested output folders are not pulled in.
+    (tmp_path / "top.jpg").write_text("x")
+    best = tmp_path / ds.BEST_DIR_NAME
+    best.mkdir()
+    (best / "kept.jpg").write_text("x")
+    hashable, _ = ds.scan_folder(tmp_path)
+    assert {p.name for p in hashable} == {"top.jpg"}
+
+
 # ---- grouper (synthetic fingerprints) -------------------------------------
 
 def _fp(name, phash, dhash, taken=None):
