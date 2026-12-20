@@ -3,7 +3,7 @@
     Photo Downselector's mark, in the same family as the other Steezy Studio
     icons (near-black rounded plate, white rim, soft sheen): a stack of two
     Polaroid-style prints. The back one is the "backup photo" tilted away; the
-    front one is the keeper, with a small sun-and-hills picture and a green
+    front one is the keeper, with a small sun-and-hills picture and a violet
     check badge. Plain vector, so it scales from the 1024px icon down to the
     small mark in the app list.
   -->
@@ -14,8 +14,8 @@
       <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
     </linearGradient>
     <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFB347"/>
-      <stop offset="1" stop-color="#FF6B6B"/>
+      <stop offset="0" stop-color="#C4B5FD"/>
+      <stop offset="1" stop-color="#7C3AED"/>
     </linearGradient>
   </defs>
 
@@ -26,8 +26,8 @@
 
   <!-- Back print: the one that goes to "backup photos" -->
   <g transform="rotate(-9 512 540)">
-    <rect x="258" y="236" width="440" height="520" rx="22" fill="#C9CCD6"/>
-    <rect x="292" y="270" width="372" height="372" rx="8" fill="#6B7080"/>
+    <rect x="258" y="236" width="440" height="520" rx="22" fill="#D4D0E6"/>
+    <rect x="292" y="270" width="372" height="372" rx="8" fill="#5B5675"/>
   </g>
 
   <!-- Front print: the keeper -->
@@ -36,14 +36,14 @@
     <clipPath id="pic"><rect x="336" y="300" width="388" height="388" rx="8"/></clipPath>
     <g clip-path="url(#pic)">
       <rect x="336" y="300" width="388" height="388" fill="url(#sky)"/>
-      <circle cx="610" cy="404" r="48" fill="#FFF4D6"/>
-      <path d="M336 688 V560 L450 452 L548 556 L610 500 L724 610 V688 Z" fill="#2C2F3F"/>
-      <path d="M336 688 V620 L420 560 L510 650 L590 590 L724 688 Z" fill="#454A60"/>
+      <circle cx="610" cy="404" r="48" fill="#FFFFFF"/>
+      <path d="M336 688 V560 L450 452 L548 556 L610 500 L724 610 V688 Z" fill="#1A1530"/>
+      <path d="M336 688 V620 L420 560 L510 650 L590 590 L724 688 Z" fill="#3B2F6B"/>
     </g>
   </g>
 
   <!-- Keeper badge -->
-  <circle cx="738" cy="738" r="118" fill="#22C55E"/>
+  <circle cx="738" cy="738" r="118" fill="#8B5CF6"/>
   <circle cx="738" cy="738" r="118" fill="none" stroke="#FFFFFF" stroke-width="22"/>
   <path d="M686 740 L726 782 L796 696" fill="none" stroke="#FFFFFF" stroke-width="38" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
