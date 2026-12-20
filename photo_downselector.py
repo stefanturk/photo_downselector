@@ -753,14 +753,14 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
     QPushButton { background: #3a3b44; border: none; border-radius: 8px;
                   padding: 10px 18px; font-size: 14px; }
     QPushButton:hover { background: #474954; }
-    QPushButton#primary { background: #4c8bf5; color: white; font-weight: 600; }
-    QPushButton#primary:hover { background: #5c97f7; }
-    QPushButton#primary:disabled { background: #33415c; color: #8a97ad; }
+    QPushButton#primary { background: #8b5cf6; color: white; font-weight: 600; }
+    QPushButton#primary:hover { background: #9d74f8; }
+    QPushButton#primary:disabled { background: #3b3360; color: #9a92b8; }
     QLineEdit { background: #2a2b33; border: 1px solid #44454f;
                 border-radius: 8px; padding: 10px; font-size: 15px; }
     QProgressBar { background: #2a2b33; border: none; border-radius: 6px;
                    height: 10px; text-align: center; }
-    QProgressBar::chunk { background: #4c8bf5; border-radius: 6px; }
+    QProgressBar::chunk { background: #8b5cf6; border-radius: 6px; }
     QScrollArea { border: none; }
     """
 
@@ -833,7 +833,7 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
             self.on_activate = on_activate
             self.on_toggle = on_toggle    # single-click: mark/unmark as a keeper
             self.on_commit = on_commit
-            self.active = False           # preview target (blue glow)
+            self.active = False           # preview target (violet glow)
             self.selected = False         # marked to keep (green ✓)
             self.setObjectName("tile")
             self.setFocusPolicy(Qt.NoFocus)       # don't steal name-box focus
@@ -874,16 +874,16 @@ def run_gui() -> int:  # noqa: C901 - cohesive GUI bootstrap
                 lay.addWidget(self.img, 1)
 
         def _update_style(self):
-            # Blue border = preview target; green fill + ✓ = marked to keep.
-            border = "#4c8bf5" if self.active else "transparent"
+            # Violet border = preview target; green fill + ✓ = marked to keep.
+            border = "#8b5cf6" if self.active else "transparent"
             if self.selected:
                 bg = "#214a30"                       # green keep tint
             else:
-                bg = "#26324a" if self.active else "#2a2b33"
+                bg = "#2e2748" if self.active else "#2a2b33"
             self.setStyleSheet(
                 f"#tile {{ background:{bg}; border:3px solid {border};"
                 f" border-radius:10px; }}"
-                " QLabel#badge { background:#4c8bf5; color:white;"
+                " QLabel#badge { background:#8b5cf6; color:white;"
                 " font-size:13px; font-weight:600; border-radius:13px; }"
                 " QLabel#check { background:#2ecc71; color:white;"
                 " font-size:15px; font-weight:700; border-radius:13px; }")
