@@ -7,7 +7,13 @@ keeper from each group, and sorts everything into **`best photos`** and
 **`best photos`** without asking. Nothing is ever deleted, and every run is
 **undoable**.
 
-## Install
+## Get it
+
+**Easiest:** install it from [Steezy Studio](https://github.com/stefanturk/steezy_studio), which builds the app
+and puts it in your Applications folder. Mac only for now.
+
+**From source:**
+
 
 ```bash
 cd photo_downselector
@@ -56,9 +62,20 @@ combined hash distance is within the slider's threshold are grouped
   Nothing is deleted — every photo lands in one of them — and the move log
   (`.downselector_moves.json`) powers undo.
 
+## Build the Mac app
+
+```bash
+./make_signing_identity.sh   # once; skip it if another Steezy Studio app already made one
+./make_app.sh                # builds "Photo Downselector.app" into /Applications
+```
+
 ## Tests
 
 ```bash
 source .venv/bin/activate
 python -m pytest test_engine.py -v
 ```
+
+## License
+
+MIT, see `LICENSE`.
